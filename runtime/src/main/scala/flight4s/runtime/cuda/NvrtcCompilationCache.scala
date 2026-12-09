@@ -85,11 +85,11 @@ final class NvrtcCompilationCache private[cuda] (
       target: ComputeCapability,
       programName: String
   ): Either[NvrtcCompilationError, NvrtcArtifact] =
-    compile(
-      NvrtcCompilationInput.generated(generated),
-      target,
-      programName
-    )
+    ToolkitIncludes.resolve(generated) match
+      case Right(resolved) =>
+        compile(NvrtcCompilationInput.generated(resolved), target, programName)
+      case Left(message) =>
+        Left(ToolkitIncludes.compileFailure(generated, target, programName, message))
 
   def compile[Args <: Tuple](
       raw: RawCudaKernel[Args],

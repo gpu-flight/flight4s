@@ -43,16 +43,28 @@ final case class Float16 private (bits: Short) extends AnyVal
 object Float16:
   def fromBits(bits: Short): Float16 = Float16(bits)
 
+  def fromFloat(value: Float): Float16 =
+    Float16(java.lang.Float.floatToFloat16(value))
+
   extension (value: Float16)
     def toShortBits: Short = value.bits
+    def toFloat: Float = java.lang.Float.float16ToFloat(value.bits)
 
 final case class BFloat16 private (bits: Short) extends AnyVal
 
 object BFloat16:
   def fromBits(bits: Short): BFloat16 = BFloat16(bits)
 
+  def fromFloat(value: Float): BFloat16 =
+    val bits = java.lang.Float.floatToRawIntBits(value)
+    if value.isNaN then
+      // Keeps sign and top payload bits; the quiet bit stops truncation yielding infinity.
+      BFloat16(((bits >>> 16) | 0x0040).toShort)
+    else BFloat16(((bits + 0x7fff + ((bits >>> 16) & 1)) >>> 16).toShort)
+
   extension (value: BFloat16)
     def toShortBits: Short = value.bits
+    def toFloat: Float = java.lang.Float.intBitsToFloat((value.bits & 0xffff) << 16)
 
 final case class Float8E4M3 private (bits: Byte) extends AnyVal
 

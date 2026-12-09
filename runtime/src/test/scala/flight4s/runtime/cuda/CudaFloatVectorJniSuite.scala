@@ -19,6 +19,18 @@ class CudaFloatVectorJniSuite extends FunSuite:
         Float4(9f, 10f, 11f, 12f), (v: Float4) => Vector(v.x, v.y, v.z, v.w))
     finally context.close()
 
+  test("vector storage kernels compile without a manual include option"):
+    assume(sys.props.contains("flight4s.cuda.native.path"), "set flight4s.cuda.native.path to run JNI tests")
+    val context = CudaContext.open(0).fold(f => fail(f.message), identity)
+    try
+      val bits = Vector(0x80000000, 0, 0x7fc01234, 0x7f800000, 0xff800000, 1, 0x3f800000, 0xbf800000)
+      def component(i: Int): Float = java.lang.Float.intBitsToFloat(bits(i % bits.size))
+      checkStorage(context, Array.tabulate(197)(i => Float2(component(i), component(i + 1))),
+        Float2(9f, 10f), (v: Float2) => Vector(v.x, v.y), CompilerOptions())
+      checkStorage(context, Array.tabulate(197)(i => Float4(component(i), component(i + 1), component(i + 2), component(i + 3))),
+        Float4(9f, 10f, 11f, 12f), (v: Float4) => Vector(v.x, v.y, v.z, v.w), CompilerOptions())
+    finally context.close()
+
   test("vector aggregates component maps zips conditionals and snapshots execute on GPU"):
     assume(sys.props.contains("flight4s.cuda.native.path"), "set flight4s.cuda.native.path to run JNI tests")
     val context = CudaContext.open(0).fold(f => fail(f.message), identity)
@@ -76,7 +88,8 @@ class CudaFloatVectorJniSuite extends FunSuite:
     val root = sys.env.getOrElse("CUDA_PATH", fail("CUDA_PATH is required for vector headers"))
     CompilerOptions(additionalNvrtcOptions = Vector(s"--include-path=${java.nio.file.Path.of(root, "include")}"))
 
-  private def checkStorage[T](context: CudaContext, data: Array[T], sentinel: T, components: T => Vector[Float])(using
+  private def checkStorage[T](context: CudaContext, data: Array[T], sentinel: T, components: T => Vector[Float],
+      compilerOptions: CompilerOptions = options)(using
       vectorType: FloatVectorType[T], codec: CudaHostCodec[T], classTag: scala.reflect.ClassTag[T]
   ): Unit =
     val definition = kernel("vectorStorage", params(input[T]("source"), output[T]("out"), value[Int]("count"))) { p =>
@@ -91,11 +104,12 @@ class CudaFloatVectorJniSuite extends FunSuite:
       scratch(literal(0)) := dynamic(threadIdx.x).read
       when(i < p._3) { p._2(i) := scratch(literal(0)).read }
     }
-    val generated = CudaCodegen.generate(definition, options).fold(f => fail(f.message), identity)
+    val generated = CudaCodegen.generate(definition, compilerOptions).fold(f => fail(f.message), identity)
     assertEquals(generated.launchRequirements.dynamicSharedMemory.get.elementSizeBytes, vectorType.sizeBytes)
     val artifact = NvrtcCompiler.compile(GeneratedCudaModule(generated.cudaSource, generated.sourceMap,
       generated.compilerOptions, Vector(generated)), context.computeCapability, "vector_storage.cu")
       .fold(f => fail(f.message + "\n" + f.compileLog), identity)
+    assertEquals(artifact.compilerOptions.values.count(_.startsWith("--include-path=")), 1, artifact.compilerOptions.values)
     val module = context.load(artifact).toOption.get
     val stream = context.createStream().toOption.get
     val source = context.allocate[T](data.length).toOption.get

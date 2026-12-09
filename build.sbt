@@ -30,6 +30,8 @@ lazy val runtime = (project in file("runtime"))
     Test / fork := sys.props.contains("flight4s.cuda.native.path"),
     Test / javaOptions ++= sys.props.get("flight4s.cuda.native.path")
       .map(path => s"-Dflight4s.cuda.native.path=$path").toSeq,
+    Test / javaOptions ++= sys.props.get("flight4s.cuda.include.path")
+      .map(path => s"-Dflight4s.cuda.include.path=$path").toSeq,
     libraryDependencies += "org.scalameta" %% "munit" % "1.0.0" % Test
   )
 
@@ -41,6 +43,8 @@ lazy val ml = (project in file("ml"))
     Test / fork := sys.props.contains("flight4s.cuda.native.path"),
     Test / javaOptions ++= sys.props.get("flight4s.cuda.native.path")
       .map(path => s"-Dflight4s.cuda.native.path=$path").toSeq,
+    Test / javaOptions ++= sys.props.get("flight4s.cuda.include.path")
+      .map(path => s"-Dflight4s.cuda.include.path=$path").toSeq,
     libraryDependencies += "org.scalameta" %% "munit" % "1.0.0" % Test
   )
 
@@ -53,6 +57,8 @@ lazy val examples = (project in file("examples"))
     fork := true,
     javaOptions ++= sys.props.get("flight4s.cuda.native.path")
       .map(path => s"-Dflight4s.cuda.native.path=$path").toSeq,
+    javaOptions ++= sys.props.get("flight4s.cuda.include.path")
+      .map(path => s"-Dflight4s.cuda.include.path=$path").toSeq,
     libraryDependencies += "org.scalameta" %% "munit" % "1.0.0" % Test
   )
 
@@ -73,6 +79,8 @@ lazy val frontendTests = (project in file("frontend-tests"))
     Test / fork := true,
     Test / javaOptions ++= sys.props.get("flight4s.cuda.native.path")
       .map(path => s"-Dflight4s.cuda.native.path=$path").toSeq,
+    Test / javaOptions ++= sys.props.get("flight4s.cuda.include.path")
+      .map(path => s"-Dflight4s.cuda.include.path=$path").toSeq,
     libraryDependencies ++= Seq(
       "org.scalameta" %% "munit" % "1.0.0" % Test,
       "org.scala-lang" %% "scala3-compiler" % scalaVersion.value % Test
