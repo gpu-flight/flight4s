@@ -1,11 +1,13 @@
 package flight4s.frontend
 
 import scala.annotation.experimental
+import scala.reflect.ClassTag
 import munit.FunSuite
 import flight4s.frontend.examples.ScalaKernels
 import flight4s.core.codegen.{CudaCodegen, GeneratedCudaModule}
 import flight4s.core.ir.{DeviceBuffer, Kernel, KernelInvocation}
 import flight4s.core.launch.{Block as LaunchBlock, Grid, LaunchConfig}
+import flight4s.core.types.{BFloat16, CudaType, Float16}
 import flight4s.runtime.cuda.*
 
 @experimental
@@ -1891,6 +1893,223 @@ class ScalaKernelCudaJniSuite extends FunSuite:
           finally
             target.close()
             data.close()
+      finally stream.close()
+    }
+
+  private val lowSentinel = 0x5a5a.toShort
+  private val lowScales = Vector(1.5f, -0.1f)
+  private def hex(bits: Short): String = f"0x${bits & 0xffff}%04x"
+
+  // Copied from the runtime CudaLowPrecisionJniSuite: specials first, then seeded non-NaN bit patterns.
+  private def lowPatterns[H: ClassTag](specials: Vector[H], fromBits: Short => H, isNaN: H => Boolean,
+      seed: Long): Int => Array[H] = count =>
+    val random = scala.util.Random(seed)
+    val generated = Iterator.continually(fromBits(random.nextInt(65536).toShort)).filterNot(isNaN)
+    (specials.iterator ++ generated).take(count).toArray
+
+  private val halfData = lowPatterns[Float16](
+    Vector(0x0000, 0x8000, 0x0001, 0x8001, 0x0003, 0x03ff, 0x83ff, 0x0400, 0x3c00, 0xbc00, 0x3555,
+      0x7bff, 0xfbff, 0x7c00, 0xfc00).map(bits => Float16.fromBits(bits.toShort)) ++
+      Vector(60000f, -50000f, 44000f, 0.1f, -3.14159f).map(Float16.fromFloat),
+    Float16.fromBits, _.toFloat.isNaN, 16L)
+
+  private val brainData = lowPatterns[BFloat16](
+    Vector(0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x0080, 0x3f80, 0xbf80, 0x3eab, 0x7f7f, 0xff7f,
+      0x7f40, 0x7f00, 0x7f80, 0xff80).map(bits => BFloat16.fromBits(bits.toShort)) ++
+      Vector(60000f, -50000f, 1e-30f, 0.1f, -3.14159f).map(BFloat16.fromFloat),
+    BFloat16.fromBits, _.toFloat.isNaN, 18L)
+
+  // Launches one 16-bit in, 16-bit out kernel per count, stream path and scalar; outputs compare as hex bits.
+  private def checkLowPrecision[H: ClassTag](context: CudaContext, data: Int => Array[H], toBits: H => Short,
+      fromBits: Short => H, scalars: Vector[Float], config: Int => LaunchConfig,
+      expected: (Array[H], Int, Float) => Vector[Short],
+      run: (CudaDeviceBuffer[H], CudaDeviceBuffer[H], Float, Int, LaunchConfig, Boolean) => Unit)(
+      using CudaType[H], CudaHostCodec[H]): Unit =
+    for count <- counts do
+      val values = data(math.max(1, count))
+      val source = context.allocate[H](values.length).toOption.get
+      val out = context.allocate[H](count + 32).toOption.get
+      try
+        assertEquals(source.copyFrom(values), Right(()))
+        for scalar <- scalars; explicit <- Vector(false, true) do
+          assertEquals(out.copyFrom(Array.fill(count + 32)(fromBits(lowSentinel))), Right(()))
+          run(source, out, scalar, count, config(count), explicit)
+          val produced = out.copyToArray().toOption.get.map(h => hex(toBits(h))).toVector
+          assertEquals(produced, expected(values, count, scalar).map(hex) ++ Vector.fill(32)(hex(lowSentinel)),
+            s"count=$count scalar=$scalar explicit=$explicit")
+          assertEquals(source.copyToArray().toOption.get.map(h => hex(toBits(h))).toVector,
+            values.map(h => hex(toBits(h))).toVector)
+      finally
+        out.close()
+        source.close()
+
+  test("quoted F16 load, Float compute and F16 store match the host bit for bit on both stream paths"):
+    val definition = ScalaKernels.scaleHalf
+    withKernel(definition) { (context, function) =>
+      val stream = context.createStream().toOption.get
+      try checkLowPrecision[Float16](context, halfData, _.toShortBits, Float16.fromBits, lowScales, config,
+        (w, count, scale) => Vector.tabulate(count)(i => Float16.fromFloat(w(i).toFloat * scale).toShortBits),
+        (w, out, scale, count, launchConfig, explicit) =>
+          launch(context, function, definition.bind((w, out, scale, count)), launchConfig, stream, explicit))
+      finally stream.close()
+    }
+
+  test("quoted BF16 load, Float compute and BF16 store match the host bit for bit on both stream paths"):
+    val definition = ScalaKernels.scaleBrain
+    withKernel(definition) { (context, function) =>
+      val stream = context.createStream().toOption.get
+      try checkLowPrecision[BFloat16](context, brainData, _.toShortBits, BFloat16.fromBits, lowScales, config,
+        (w, count, scale) => Vector.tabulate(count)(i => BFloat16.fromFloat(w(i).toFloat * scale).toShortBits),
+        (w, out, scale, count, launchConfig, explicit) =>
+          launch(context, function, definition.bind((w, out, scale, count)), launchConfig, stream, explicit))
+      finally stream.close()
+    }
+
+  test("quoted 16-bit NaN inputs produce NaN outputs in both formats"):
+    val half = ScalaKernels.scaleHalf
+    withKernel(half) { (context, function) =>
+      val nans = Vector(0x7e00, 0xfe00, 0x7c01, 0x7fff).map(bits => Float16.fromBits(bits.toShort))
+      val source = context.allocate[Float16](nans.size).toOption.get
+      val out = context.allocate[Float16](nans.size).toOption.get
+      try
+        assertEquals(source.copyFrom(nans.toArray), Right(()))
+        assertEquals(function.launch(half.bind((source, out, 1.5f, nans.size)), config(nans.size)), Right(()))
+        assertEquals(context.synchronize(), Right(()))
+        val produced = out.copyToArray().toOption.get.toVector
+        assert(produced.forall(_.toFloat.isNaN), produced.map(h => hex(h.toShortBits)))
+      finally
+        out.close()
+        source.close()
+    }
+    val brain = ScalaKernels.scaleBrain
+    withKernel(brain) { (context, function) =>
+      val nans = Vector(0x7fc0, 0xffc0, 0x7f81, 0x7fff).map(bits => BFloat16.fromBits(bits.toShort))
+      val source = context.allocate[BFloat16](nans.size).toOption.get
+      val out = context.allocate[BFloat16](nans.size).toOption.get
+      try
+        assertEquals(source.copyFrom(nans.toArray), Right(()))
+        assertEquals(function.launch(brain.bind((source, out, 1.5f, nans.size)), config(nans.size)), Right(()))
+        assertEquals(context.synchronize(), Right(()))
+        val produced = out.copyToArray().toOption.get.toVector
+        assert(produced.forall(_.toFloat.isNaN), produced.map(h => hex(h.toShortBits)))
+      finally
+        out.close()
+        source.close()
+    }
+
+  test("quoted BF16 weights times F16 activations through tanh store F16 within the libm tolerance"):
+    val definition = ScalaKernels.mixedTanh
+    withKernel(definition) { (context, function) =>
+      val stream = context.createStream().toOption.get
+      try
+        val random = scala.util.Random(29L)
+        val weightSpecials = Vector(0.0f, -0.0f, 1.0f, -1.0f, 100.0f, 1e-3f)
+        val activationSpecials = Vector(0.5f, 2.0f, -0.0f, 0.25f, -3.0f, 1000.0f)
+        for count <- counts do
+          val size = math.max(1, count)
+          val weights = (weightSpecials.iterator ++ Iterator.continually(random.nextFloat() * 6 - 3))
+            .take(size).map(BFloat16.fromFloat).toArray
+          val activations = (activationSpecials.iterator ++ Iterator.continually(random.nextFloat() * 4 - 2))
+            .take(size).map(Float16.fromFloat).toArray
+          val w = context.allocate[BFloat16](size).toOption.get
+          val a = context.allocate[Float16](size).toOption.get
+          val out = context.allocate[Float16](count + 32).toOption.get
+          try
+            assertEquals(w.copyFrom(weights), Right(()))
+            assertEquals(a.copyFrom(activations), Right(()))
+            for explicit <- Vector(false, true) do
+              assertEquals(out.copyFrom(Array.fill(count + 32)(Float16.fromBits(lowSentinel))), Right(()))
+              launch(context, function, definition.bind((w, a, out, count)), config(count), stream, explicit)
+              val produced = out.copyToArray().toOption.get
+              for i <- 0 until count do
+                val expected = math.tanh((weights(i).toFloat * activations(i).toFloat).toDouble)
+                val actual = produced(i).toFloat
+                assert(math.abs(actual - expected) <= 6e-4,
+                  s"count=$count i=$i w=${weights(i).toFloat} a=${activations(i).toFloat} actual=$actual expected=$expected")
+              assertEquals(produced.drop(count).map(h => hex(h.toShortBits)).toVector, Vector.fill(32)(hex(lowSentinel)))
+              assertEquals(w.copyToArray().toOption.get.map(_.toShortBits).toVector, weights.map(_.toShortBits).toVector)
+              assertEquals(a.copyToArray().toOption.get.map(_.toShortBits).toVector, activations.map(_.toShortBits).toVector)
+          finally
+            out.close()
+            a.close()
+            w.close()
+      finally stream.close()
+    }
+
+  test("quoted F16 shared tiles narrow, barrier and widen neighbour elements bit for bit"):
+    val definition = ScalaKernels.halfTile
+    withKernel(definition) { (context, function) =>
+      val stream = context.createStream().toOption.get
+      try
+        val probe = context.allocate[Float16](32).toOption.get
+        try assert(function.launch(definition.bind((probe, probe, 1.5f, 1)), LaunchConfig(Grid.x(1), LaunchBlock.x(32))).isLeft)
+        finally probe.close()
+        checkLowPrecision[Float16](context, halfData, _.toShortBits, Float16.fromBits, lowScales, config,
+          (w, count, scale) => Vector.tabulate(count) { i =>
+            val neighbor = (i / 64) * 64 + (i % 64 + 1) % 64
+            val stored = Float16.fromFloat(if neighbor < count then w(neighbor).toFloat * scale else 0.0f)
+            Float16.fromFloat(stored.toFloat + 0.5f).toShortBits
+          },
+          (w, out, scale, count, launchConfig, explicit) =>
+            launch(context, function, definition.bind((w, out, scale, count)), launchConfig, stream, explicit))
+      finally stream.close()
+    }
+
+  test("quoted BF16 dynamic shared storage sizes at launch and rounds bit for bit"):
+    val definition = ScalaKernels.brainDynamic
+    withKernel(definition) { (context, function) =>
+      val stream = context.createStream().toOption.get
+      try
+        val probe = context.allocate[BFloat16](64).toOption.get
+        try
+          val invocation = definition.bind((probe, probe, 0.5f, 1))
+          assert(function.launch(invocation, config(1)).isLeft)
+          assert(function.launch(invocation, config(1).copy(dynamicSharedMemoryBytes = 127)).isLeft)
+          assert(function.launch(invocation, LaunchConfig(Grid.x(1), LaunchBlock.x(32), dynamicSharedMemoryBytes = 64 * 2)).isLeft)
+        finally probe.close()
+        checkLowPrecision[BFloat16](context, brainData, _.toShortBits, BFloat16.fromBits, Vector(0.5f, -3.0f),
+          count => config(count).copy(dynamicSharedMemoryBytes = 64 * 2),
+          (w, count, bias) => Vector.tabulate(count) { i =>
+            val neighbor = (i / 64) * 64 + (i % 64 + 1) % 64
+            val stored = BFloat16.fromFloat(if neighbor < count then w(neighbor).toFloat + bias else 0.0f)
+            BFloat16.fromFloat(stored.toFloat * 0.5f).toShortBits
+          },
+          (w, out, bias, count, launchConfig, explicit) =>
+            launch(context, function, definition.bind((w, out, bias, count)), launchConfig, stream, explicit))
+      finally stream.close()
+    }
+
+  test("quoted F16 local arrays keep per-thread 16-bit windows bit for bit across static and dynamic indices"):
+    val definition = ScalaKernels.halfWindow
+    withKernel(definition) { (context, function) =>
+      val stream = context.createStream().toOption.get
+      try checkLowPrecision[Float16](context, halfData, _.toShortBits, Float16.fromBits, Vector(0.0f), config,
+        (w, count, _) => Vector.tabulate(count) { i =>
+          val window = new Array[Float16](2)
+          window(0) = Float16.fromFloat(w(i).toFloat * 0.5f)
+          window(1) = Float16.fromFloat(window(0).toFloat + 1.0f)
+          val slot = i % 2
+          Float16.fromFloat(window(slot).toFloat + window(1 - slot).toFloat).toShortBits
+        },
+        (w, out, _, count, launchConfig, explicit) =>
+          launch(context, function, definition.bind((w, out, count)), launchConfig, stream, explicit))
+      finally stream.close()
+    }
+
+  test("quoted rank-2 BF16 and rank-3 F16 shared tiles and BF16 local windows read mirrored lanes bit for bit"):
+    val definition = ScalaKernels.stagedPlanes
+    withKernel(definition) { (context, function) =>
+      val stream = context.createStream().toOption.get
+      try checkLowPrecision[Float16](context, halfData, _.toShortBits, Float16.fromBits, lowScales, config,
+        (w, count, scale) => Vector.tabulate(count) { i =>
+          val mirror = (i / 64) * 64 + 63 - i % 64
+          val plane = BFloat16.fromFloat(if mirror < count then w(mirror).toFloat * scale else 0.0f)
+          val cube = Float16.fromFloat(if mirror < count then w(mirror).toFloat + 1.0f else 0.0f)
+          val window = Vector(BFloat16.fromFloat(plane.toFloat), BFloat16.fromFloat(cube.toFloat))
+          Float16.fromFloat(window(i % 2).toFloat).toShortBits
+        },
+        (w, out, scale, count, launchConfig, explicit) =>
+          launch(context, function, definition.bind((w, out, scale, count)), launchConfig, stream, explicit))
       finally stream.close()
     }
 

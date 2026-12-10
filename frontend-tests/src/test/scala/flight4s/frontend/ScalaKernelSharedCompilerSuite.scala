@@ -99,7 +99,7 @@ class ScalaKernelSharedCompilerSuite extends FunSuite:
     rejected("var tile = sharedArray[Int](64)", "must be immutable")
     rejected("val tile = sharedArray[Int](64); var alias = tile", "must be immutable")
     for tpe <- Vector("Long", "String", "(Int, Int)") do
-      rejected(s"val tile = sharedArray[$tpe](64)", "Int, Float, Double and Boolean elements only")
+      rejected(s"val tile = sharedArray[$tpe](64)", "Int, Float, Double, Boolean, Float16 and BFloat16 elements only")
 
   test("host factories captures conditional handles and lookalike API names are not erased"):
     rejected("val tile = Host.make()", "direct sharedArray declaration", "object Host { def make(): DeviceSharedArray[Int] = throw new Exception }")

@@ -7,7 +7,7 @@ import flight4s.core.codegen.{CudaCodegen, DynamicSharedMemoryRequirement}
 import flight4s.core.dsl.{CudaDsl, DslSourcePosition}
 import flight4s.core.dsl.CudaDsl.*
 import flight4s.core.ir.*
-import flight4s.core.types.{CudaType, UInt}
+import flight4s.core.types.{BF16, BFloat16, CudaType, F16, Float16, UInt}
 import flight4s.core.launch.{Block as LaunchBlock}
 
 @experimental
@@ -997,6 +997,148 @@ class ScalaKernelIrSuite extends FunSuite:
     assertReference(actual, reference)
     assertEquals(KernelValidator.validate(actual).warnings, Vector.empty)
 
+  private def assertLowPrecisionReference[Args <: Tuple](actual: Kernel[Args], reference: Kernel[Args]): Unit =
+    assertReference(actual, reference)
+    assertEquals(actual.params, reference.params)
+    assertEquals(actual.signature.abiDescriptors, reference.signature.abiDescriptors)
+    assertEquals(KernelValidator.validate(actual).warnings, Vector.empty)
+
+  test("quoted F16 scaling exactly matches the explicit load widen compute narrow store kernel"):
+    val actual = ScalaKernels.scaleHalf
+    val names = namesOf(actual)
+    def declare[T](initial: Expr[T])(using CudaType[T], BlockBuilder): Expr[T] = local(names.dequeue(), initial).read
+    val reference = CudaDsl.kernel(actual.name, params(input[Float16]("w"), output[Float16]("out"),
+        value[Float]("scale"), value[Int]("n"))) { p =>
+      val i = declare(blockIdx.x * blockDim.x + threadIdx.x)
+      when(i < p._4) {
+        val x = declare(convert.f16ToF32(p._1(i).read))
+        p._2(i) := convert.f32ToF16(x * p._3)
+      }
+    }
+    assert(names.isEmpty)
+    assertLowPrecisionReference(actual, reference)
+
+  test("quoted BF16 scaling exactly matches the explicit load widen compute narrow store kernel"):
+    val actual = ScalaKernels.scaleBrain
+    val names = namesOf(actual)
+    def declare[T](initial: Expr[T])(using CudaType[T], BlockBuilder): Expr[T] = local(names.dequeue(), initial).read
+    val reference = CudaDsl.kernel(actual.name, params(input[BFloat16]("w"), output[BFloat16]("out"),
+        value[Float]("scale"), value[Int]("n"))) { p =>
+      val i = declare(blockIdx.x * blockDim.x + threadIdx.x)
+      when(i < p._4) {
+        val x = declare(convert.bf16ToF32(p._1(i).read))
+        p._2(i) := convert.f32ToBF16(x * p._3)
+      }
+    }
+    assert(names.isEmpty)
+    assertLowPrecisionReference(actual, reference)
+
+  test("quoted mixed BF16 and F16 tanh exactly matches explicit Convert nodes, never accumulator widening"):
+    val actual = ScalaKernels.mixedTanh
+    val names = namesOf(actual)
+    def declare[T](initial: Expr[T])(using CudaType[T], BlockBuilder): Expr[T] = local(names.dequeue(), initial).read
+    val reference = CudaDsl.kernel(actual.name, params(input[BFloat16]("w"), input[Float16]("a"),
+        output[Float16]("out"), value[Int]("n"))) { p =>
+      val i = declare(blockIdx.x * blockDim.x + threadIdx.x)
+      when(i < p._4) {
+        val product = declare(convert.bf16ToF32(p._1(i).read) * convert.f16ToF32(p._2(i).read))
+        p._3(i) := convert.f32ToF16(tanh(product))
+      }
+    }
+    assert(names.isEmpty)
+    assertLowPrecisionReference(actual, reference)
+
+  test("quoted F16 shared tiles exactly match explicit 16-bit shared stores barriers and widened neighbour reads"):
+    val actual = ScalaKernels.halfTile
+    val names = namesOf(actual)
+    def declare[T](initial: Expr[T])(using CudaType[T], BlockBuilder): Expr[T] = local(names.dequeue(), initial).read
+    val reference = CudaDsl.kernel(actual.name, params(input[Float16]("w"), output[Float16]("out"),
+        value[Float]("scale"), value[Int]("n"))) { p =>
+      val tile = sharedArray[Float16](actual.sharedMemory.head.name, 64)
+      val lane = declare(threadIdx.x)
+      val i = declare(blockIdx.x * blockDim.x + lane)
+      tile(lane) := convert.f32ToF16(choose(i < p._4)(convert.f16ToF32(p._1(i).read) * p._3)(literal(0.0f)))
+      barrier()
+      when(i < p._4) {
+        p._2(i) := convert.f32ToF16(convert.f16ToF32(tile((lane + literal(1)) % literal(64)).read) + literal(0.5f))
+      }
+    }.requiringBlock(LaunchBlock.x(64))
+    assert(names.isEmpty)
+    assertLowPrecisionReference(actual, reference)
+    assert(CudaCodegen.generate(actual).toOption.get.cudaSource.contains("__shared__ __half "))
+
+  test("quoted BF16 dynamic shared storage exactly matches the explicit declaration and a two-byte launch requirement"):
+    val actual = ScalaKernels.brainDynamic
+    val names = namesOf(actual)
+    def declare[T](initial: Expr[T])(using CudaType[T], BlockBuilder): Expr[T] = local(names.dequeue(), initial).read
+    val reference = CudaDsl.kernel(actual.name, params(input[BFloat16]("w"), output[BFloat16]("out"),
+        value[Float]("bias"), value[Int]("n"))) { p =>
+      val tile = dynamicSharedArray[BFloat16](actual.sharedMemory.head.name)
+      val lane = declare(threadIdx.x)
+      val i = declare(blockIdx.x * blockDim.x + lane)
+      tile(lane) := convert.f32ToBF16(choose(i < p._4)(convert.bf16ToF32(p._1(i).read) + p._3)(literal(0.0f)))
+      barrier()
+      when(i < p._4) {
+        p._2(i) := convert.f32ToBF16(convert.bf16ToF32(tile((lane + literal(1)) % literal(64)).read) * literal(0.5f))
+      }
+    }.requiringBlock(LaunchBlock.x(64))
+    assert(names.isEmpty)
+    assertLowPrecisionReference(actual, reference)
+    val generated = CudaCodegen.generate(actual).toOption.get
+    assertEquals(generated.launchRequirements.dynamicSharedMemory,
+      Some(DynamicSharedMemoryRequirement(elementSizeBytes = 2, elementAlignmentBytes = 2)))
+    assert(generated.cudaSource.contains("extern __shared__ __align__(2) __nv_bfloat16 "))
+
+  test("quoted F16 local arrays exactly match explicit thread-local 16-bit declarations and element accesses"):
+    val actual = ScalaKernels.halfWindow
+    val names = namesOf(actual)
+    val arrayNames = scala.collection.mutable.Queue.from(all(actual.body).collect { case d: LocalArrayDeclaration[?] => d.array.name })
+    def declare[T](initial: Expr[T])(using CudaType[T], BlockBuilder): Expr[T] = local(names.dequeue(), initial).read
+    val reference = CudaDsl.kernel(actual.name, params(input[Float16]("w"), output[Float16]("out"),
+        value[Int]("n"))) { p =>
+      val window = localArray[Float16](arrayNames.dequeue(), 2)
+      val i = declare(blockIdx.x * blockDim.x + threadIdx.x)
+      when(i < p._3) {
+        window(literal(0)) := convert.f32ToF16(convert.f16ToF32(p._1(i).read) * literal(0.5f))
+        window(literal(1)) := convert.f32ToF16(convert.f16ToF32(window(literal(0)).read) + literal(1.0f))
+        val slot = declare(i % literal(2))
+        p._2(i) := convert.f32ToF16(convert.f16ToF32(window(slot).read) + convert.f16ToF32(window(literal(1) - slot).read))
+      }
+    }
+    assert(names.isEmpty)
+    assert(arrayNames.isEmpty)
+    assertLowPrecisionReference(actual, reference)
+
+  test("quoted rank-2 and rank-3 16-bit shared reads and BF16 local arrays exactly match explicit index order"):
+    val actual = ScalaKernels.stagedPlanes
+    val names = namesOf(actual)
+    val arrayNames = scala.collection.mutable.Queue.from(all(actual.body).collect { case d: LocalArrayDeclaration[?] => d.array.name })
+    def declare[T](initial: Expr[T])(using CudaType[T], BlockBuilder): Expr[T] = local(names.dequeue(), initial).read
+    val reference = CudaDsl.kernel(actual.name, params(input[Float16]("w"), output[Float16]("out"),
+        value[Float]("scale"), value[Int]("n"))) { p =>
+      val plane = sharedArray2D[BFloat16](actual.sharedMemory(0).name, 2, 32)
+      val cube = sharedArray3D[Float16](actual.sharedMemory(1).name, 2, 2, 16)
+      val window = localArray[BFloat16](arrayNames.dequeue(), 2)
+      val lane = declare(threadIdx.x)
+      val i = declare(blockIdx.x * blockDim.x + lane)
+      plane(lane / literal(32), lane % literal(32)) :=
+        convert.f32ToBF16(choose(i < p._4)(convert.f16ToF32(p._1(i).read) * p._3)(literal(0.0f)))
+      cube(lane / literal(32), (lane / literal(16)) % literal(2), lane % literal(16)) :=
+        convert.f32ToF16(choose(i < p._4)(convert.f16ToF32(p._1(i).read) + literal(1.0f))(literal(0.0f)))
+      barrier()
+      when(i < p._4) {
+        window(literal(0)) := convert.f32ToBF16(convert.bf16ToF32(
+          plane(literal(1) - lane / literal(32), literal(31) - lane % literal(32)).read))
+        window(literal(1)) := convert.f32ToBF16(convert.f16ToF32(cube(literal(1) - lane / literal(32),
+          literal(1) - (lane / literal(16)) % literal(2), literal(15) - lane % literal(16)).read))
+        p._2(i) := convert.f32ToF16(convert.bf16ToF32(window(i % literal(2)).read))
+      }
+    }.requiringBlock(LaunchBlock.x(64))
+    assert(names.isEmpty)
+    assert(arrayNames.isEmpty)
+    assertEquals(actual.sharedMemory.map(_.valueType), Vector(BF16, F16))
+    assertLowPrecisionReference(actual, reference)
+
   test("quoted row loops exactly match ordered explicit DSL loops and bound snapshots"):
     val actual = ScalaKernels.rowSum
     val names = namesOf(actual)
@@ -1798,7 +1940,9 @@ class ScalaKernelIrSuite extends FunSuite:
       () => ScalaKernels.scopedBounds, () => ScalaKernels.scopedBitmask, () => ScalaKernels.scopedClaim,
       () => ScalaKernels.mathActivation, () => ScalaKernels.mathLogistic, () => ScalaKernels.mathDistance,
       () => ScalaKernels.bitPack, () => ScalaKernels.negateBlend, () => ScalaKernels.convertBlend,
-      () => ScalaKernels.localWindow)
+      () => ScalaKernels.localWindow, () => ScalaKernels.scaleHalf, () => ScalaKernels.scaleBrain,
+      () => ScalaKernels.mixedTanh, () => ScalaKernels.halfTile, () => ScalaKernels.brainDynamic,
+      () => ScalaKernels.halfWindow, () => ScalaKernels.stagedPlanes)
     factories.foreach { factory =>
       val actual = factory()
       val statements = all(actual.body)

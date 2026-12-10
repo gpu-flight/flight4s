@@ -97,7 +97,7 @@ class ScalaKernelDynamicSharedCompilerSuite extends FunSuite:
     rejected("var tile = dynamicSharedArray[Int]()", "must be immutable")
     rejected("val tile = dynamicSharedArray[Int](); var alias = tile", "must be immutable")
     for tpe <- Vector("Long", "String", "(Int, Int)") do
-      rejected(s"val tile = dynamicSharedArray[$tpe]()", "Int, Float, Double and Boolean elements only")
+      rejected(s"val tile = dynamicSharedArray[$tpe]()", "Int, Float, Double, Boolean, Float16 and BFloat16 elements only")
 
   test("host factories captures conditional handles and lookalike dynamic APIs are not erased"):
     rejected("val tile = Host.make()", "direct dynamicSharedArray declaration", "object Host { def make(): DeviceDynamicSharedArray[Int] = throw new Exception }")

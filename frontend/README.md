@@ -52,7 +52,10 @@ scalar and flat/named-tuple yield/map/flatMap/withFilter/foreach plans with
 ordered scalar and immutable tuple `foldLeft` initializers; buffers with
 immutable aliases (an input's `update` requires read-write evidence, and
 lowering independently requires an output parameter); static 1-D/2-D/3-D and
-dynamic shared arrays; thread-local `localArray`; `sync.block()`,
+dynamic shared arrays; thread-local `localArray`; `Float16`/`BFloat16`
+storage elements for buffers, shared and local arrays, entered through the
+`f16ToF32`/`bf16ToF32` widening and `f32ToF16`/`f32ToBF16` narrowing markers;
+`sync.block()`,
 `sync.blockAfter`, `sync.warp(mask)` and `sync.warpAfter(mask)` with
 compile-time masks (`barrier()` retained for compatibility);
 `warpReduceSum`/`warpReduceTree` with optional widths, `blockReduction`
@@ -80,10 +83,16 @@ sweep suite (`ScalaKernelDiagnosticsSuite`) pins verbatim:
 | Dynamic or nonpositive storage sizes | "positive compile-time Int constants" |
 | Conditional shared/local array declarations | "outside branches and loops" |
 | Embedded reductions, shuffles, atomic results, folds | "directly initialize" |
-| Non-primitive elements and fold states | "Int, Float, Double and Boolean" |
+| Other shared and local array element types (Long, FP8, UInt, vectors) | "Int, Float, Double, Boolean, Float16 and BFloat16 elements only" |
+| Other buffer and scalar parameter types (FP8, UInt, vectors) | "buffer parameters only" |
+| Non-primitive locals and fold states | "primitive locals" |
+| 16-bit locals, copies, comparisons, host conversions and value parameters | "straight into f16ToF32 or bf16ToF32" |
 
-Vector and low-precision source types, signature inference and Unit-style
-annotated methods stay deferred (REMAINING_WORK.md). This is a documented
+Arithmetic and ordering on `Float16`/`BFloat16` (`+`, `*`, `<`, unary `-`)
+are Scala typer errors ("is not a member of flight4s.core.types.Float16")
+before the macro runs, and no operators are added; widen to Float first.
+Vector source types, signature inference and Unit-style annotated methods
+stay deferred (REMAINING_WORK.md). This is a documented
 compiler subset, not a sandbox. Host kernel names and signatures evaluate once
 in normal call order; that configuration is outside the body. Existing
 validation and CUDA generation remain authoritative.
@@ -95,12 +104,13 @@ one probe per boundary-table row so the table and the actual messages cannot
 drift. Exact-IR reference pairs in `ScalaKernelIrSuite` compare every staged
 fixture node-for-node against an independently written explicit-DSL kernel,
 aligning only source spans. GPU fixtures in `ScalaKernelCudaJniSuite`
-(currently 68) execute against CPU references over counts
+(currently 76) execute against CPU references over counts
 0/1/63/64/65/193/257 with sentinel tails, input preservation and both stream
 paths, and pass memcheck, racecheck and synccheck. Where Scala defines the
 semantics, the GPU asserts bit-exact equality (Int arithmetic, shifts,
-conversions, negation); the one documented tolerance is CUDA libm vs JVM ulps
-in device math, the same boundary flight4s-ml documents for `tanh`.
+conversions, negation, 16-bit narrowing); the one documented tolerance is
+CUDA libm vs JVM ulps in device math, the same boundary flight4s-ml documents
+for `tanh`.
 A runnable end-to-end kernel lives in the examples module
 (`QuotedRowNormalizeExample`), combining shared memory, barriers, block
 reductions, device math, conversions and a local array in one quoted kernel.
@@ -109,7 +119,8 @@ reductions, device math, conversions and a local array in one quoted kernel.
 
 `sharedArray[T](elementCount)` returns a `DeviceSharedArray[T]` marker, distinct
 from the global `DeviceArray[T, Mode]` used by kernel arguments. It must directly
-initialize an immutable val. Elements are `Int`, `Float`, `Double` or `Boolean`;
+initialize an immutable val. Elements are `Int`, `Float`, `Double` or `Boolean`,
+or `Float16`/`BFloat16` under the low-precision storage contract below;
 the size must be a positive compile-time Int constant in the typed tree. A normal
 device val, parameter or host capture is not a compile-time size.
 
@@ -995,7 +1006,8 @@ private, uninitialized C++ automatic array per thread, with no sharing and
 therefore no barrier interaction or launch-shape requirement. Sizes are
 positive compile-time Int constants; bindings are immutable with aliases
 sharing the handle; declarations stay in unconditional scopes like shared
-storage; elements are Int, Float, Double or Boolean; indices may be static or
+storage; elements are Int, Float, Double or Boolean, or Float16/BFloat16
+under the low-precision storage contract; indices may be static or
 dynamic Int expressions. Register promotion versus per-thread local memory is
 the CUDA compiler's choice, not part of the contract.
 
@@ -1076,6 +1088,81 @@ outF(i) = ints(i).toFloat * 0.5f + doubles(i).toFloat
 double widened = ::__int2double_rn(ints[i]);
 outF[i] = ((::__int2float_rn(ints[i]) * 0.5f) + ::__double2float_rn(doubles[i]));
 ```
+
+### Low-Precision Storage Contract
+
+`Float16` and `BFloat16` (imported from `flight4s.core.types`; `ScalaKernel`
+does not re-export them) are storage element types only: `input`, `output`
+and `inOut` buffers, static 1-D/2-D/3-D and dynamic shared arrays, and local
+arrays. A 16-bit value never lives in the kernel body. `f16ToF32` and
+`bf16ToF32` must take a direct element read of the matching type (an
+ascription is allowed); `f32ToF16` and `f32ToBF16` must be the whole
+right-hand side of a write to a matching 16-bit element and always round to
+nearest even. All four stage the explicit DSL's `convert.*` helpers, so the
+IR is the same `Convert` node an explicit kernel builds. Every other shape
+rejects with one diagnostic before its operand is translated: 16-bit locals
+and vars, element-to-element copies, conditionals of narrowings, round trips,
+`==`/`!=` and other `Any` members, `toFloat`, `toShortBits` and `.bits` (also
+as operands of Int or Float operators), `Float16.fromFloat`, same-named host
+helpers, value parameters, tuple and traversal results. Shuffles, warp
+reductions, device math and atomic results on a 16-bit element reach the
+same diagnostic before their own element-type checks. Only atomic statements
+(`atomic(...).add`, scoped `store`) and `blockReduction[Float16]`
+declarations keep their own element-type messages.
+
+The CUDA blocks below are simplified: generated code wraps index builtins in
+`static_cast<int>` and hoists shared declarations to the top of the kernel.
+
+```scala
+import flight4s.core.types.{BFloat16, Float16}
+
+kernel("mixedTanh", params(input[BFloat16]("w"), input[Float16]("a"),
+    output[Float16]("out"), value[Int]("n"))) { p =>
+  val i = blockIdx.x * blockDim.x + threadIdx.x
+  if i < p._4 then
+    val product = bf16ToF32(p._1(i)) * f16ToF32(p._2(i))
+    p._3(i) = f32ToF16(tanh(product))
+}
+```
+
+```cpp
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+extern "C" __global__ void mixedTanh(const __nv_bfloat16* w, const __half* a, __half* out, int n) {
+  int i = ((blockIdx.x * blockDim.x) + threadIdx.x);
+  if ((i < n)) {
+    float product = (__bfloat162float(w[i]) * __half2float(a[i]));
+    out[i] = __float2half_rn(::tanhf(product));
+  }
+}
+```
+
+Shared and local storage follow the same rule, and a conditional belongs
+inside the narrowing, not around it. Dynamic shared 16-bit storage aligns to
+2 bytes, so `LaunchConfig.dynamicSharedMemoryBytes` must be a nonzero
+multiple of 2.
+
+```scala
+val tile = sharedArray[Float16](64)
+tile(lane) = f32ToF16(if i < n then f16ToF32(w(i)) * scale else 0.0f)
+val staged = dynamicSharedArray[BFloat16]()
+val window = localArray[Float16](2)
+```
+
+```cpp
+__shared__ __half tile[64];
+tile[lane] = __float2half_rn(((i < n) ? (__half2float(w[i]) * scale) : 0x0.0p0f));
+extern __shared__ __align__(2) __nv_bfloat16 staged[];
+__half window[2];
+```
+
+The `cuda_fp16.h` and `cuda_bf16.h` includes are emitted and resolved
+automatically. Narrowing the result of a single multiply or add matches the
+host `Float16.fromFloat`/`BFloat16.fromFloat` bit for bit. NVRTC may contract
+a multiply feeding an add into one FMA, so longer expressions can round
+differently from a two-step host reference. NaN stays NaN, but its payload is
+not preserved.
 
 ## Kernel Annotation Prototype
 

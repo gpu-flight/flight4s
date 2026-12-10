@@ -104,8 +104,8 @@ class ScalaKernelSharedRankCompilerSuite extends FunSuite:
     rejected("val tile = sharedArray2D[Int](2, 32); var alias = tile", "must be immutable")
     rejected("var cube = sharedArray3D[Int](2, 2, 8)", "must be immutable")
     for tpe <- Vector("Long", "String", "(Int, Int)") do
-      rejected(s"val tile = sharedArray2D[$tpe](2, 32)", "Int, Float, Double and Boolean elements only")
-      rejected(s"val cube = sharedArray3D[$tpe](2, 2, 8)", "Int, Float, Double and Boolean elements only")
+      rejected(s"val tile = sharedArray2D[$tpe](2, 32)", "Int, Float, Double, Boolean, Float16 and BFloat16 elements only")
+      rejected(s"val cube = sharedArray3D[$tpe](2, 2, 8)", "Int, Float, Double, Boolean, Float16 and BFloat16 elements only")
 
   test("host factories captures conditional handles and lookalike rank APIs are not erased"):
     rejected("val tile = Host.make()", "direct sharedArray2D declaration", "object Host { def make(): DeviceSharedArray2D[Int] = throw new Exception }")

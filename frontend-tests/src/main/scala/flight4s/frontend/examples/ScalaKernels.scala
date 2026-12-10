@@ -4,6 +4,7 @@ import scala.annotation.experimental
 import flight4s.frontend.ScalaKernel.*
 import flight4s.core.ir.MemoryOrder
 import flight4s.core.launch.{Block as LaunchBlock}
+import flight4s.core.types.{BFloat16, Float16}
 
 @experimental
 object ScalaKernels:
@@ -339,6 +340,78 @@ object ScalaKernels:
       alias(slot) = alias(slot) + 2.0f
       p._2(i) = window(0) + window(1) + window(2) + window(3)
   }
+
+  def scaleHalf = kernel("quotedScaleHalf", params(input[Float16]("w"), output[Float16]("out"),
+      value[Float]("scale"), value[Int]("n"))) { p =>
+    val i = blockIdx.x * blockDim.x + threadIdx.x
+    if i < p._4 then
+      val x = f16ToF32(p._1(i))
+      p._2(i) = f32ToF16(x * p._3)
+  }
+
+  def scaleBrain = kernel("quotedScaleBrain", params(input[BFloat16]("w"), output[BFloat16]("out"),
+      value[Float]("scale"), value[Int]("n"))) { p =>
+    val i = blockIdx.x * blockDim.x + threadIdx.x
+    if i < p._4 then
+      val x = bf16ToF32(p._1(i))
+      p._2(i) = f32ToBF16(x * p._3)
+  }
+
+  def mixedTanh = kernel("quotedMixedTanh", params(input[BFloat16]("w"), input[Float16]("a"),
+      output[Float16]("out"), value[Int]("n"))) { p =>
+    val i = blockIdx.x * blockDim.x + threadIdx.x
+    if i < p._4 then
+      val product = bf16ToF32(p._1(i)) * f16ToF32(p._2(i))
+      p._3(i) = f32ToF16(tanh(product))
+  }
+
+  def halfTile = kernel("quotedHalfTile", params(input[Float16]("w"), output[Float16]("out"),
+      value[Float]("scale"), value[Int]("n"))) { p =>
+    val tile = sharedArray[Float16](64)
+    val lane = threadIdx.x
+    val i = blockIdx.x * blockDim.x + lane
+    tile(lane) = f32ToF16(if i < p._4 then f16ToF32(p._1(i)) * p._3 else 0.0f)
+    barrier()
+    if i < p._4 then p._2(i) = f32ToF16(f16ToF32(tile((lane + 1) % 64)) + 0.5f)
+  }.requiringBlock(LaunchBlock.x(64))
+
+  def brainDynamic = kernel("quotedBrainDynamic", params(input[BFloat16]("w"), output[BFloat16]("out"),
+      value[Float]("bias"), value[Int]("n"))) { p =>
+    val tile = dynamicSharedArray[BFloat16]()
+    val lane = threadIdx.x
+    val i = blockIdx.x * blockDim.x + lane
+    tile(lane) = f32ToBF16(if i < p._4 then bf16ToF32(p._1(i)) + p._3 else 0.0f)
+    barrier()
+    if i < p._4 then p._2(i) = f32ToBF16(bf16ToF32(tile((lane + 1) % 64)) * 0.5f)
+  }.requiringBlock(LaunchBlock.x(64))
+
+  def halfWindow = kernel("quotedHalfWindow", params(input[Float16]("w"), output[Float16]("out"),
+      value[Int]("n"))) { p =>
+    val window = localArray[Float16](2)
+    val alias = window
+    val i = blockIdx.x * blockDim.x + threadIdx.x
+    if i < p._3 then
+      window(0) = f32ToF16(f16ToF32(p._1(i)) * 0.5f)
+      alias(1) = f32ToF16(f16ToF32(window(0)) + 1.0f)
+      val slot = i % 2
+      p._2(i) = f32ToF16(f16ToF32(alias(slot)) + f16ToF32(window(1 - slot)))
+  }
+
+  def stagedPlanes = kernel("quotedStagedPlanes", params(input[Float16]("w"), output[Float16]("out"),
+      value[Float]("scale"), value[Int]("n"))) { p =>
+    val plane = sharedArray2D[BFloat16](2, 32)
+    val cube = sharedArray3D[Float16](2, 2, 16)
+    val window = localArray[BFloat16](2)
+    val lane = threadIdx.x
+    val i = blockIdx.x * blockDim.x + lane
+    plane(lane / 32, lane % 32) = f32ToBF16(if i < p._4 then f16ToF32(p._1(i)) * p._3 else 0.0f)
+    cube(lane / 32, (lane / 16) % 2, lane % 16) = f32ToF16(if i < p._4 then f16ToF32(p._1(i)) + 1.0f else 0.0f)
+    barrier()
+    if i < p._4 then
+      window(0) = f32ToBF16(bf16ToF32(plane(1 - lane / 32, 31 - lane % 32)))
+      window(1) = f32ToBF16(f16ToF32(cube(1 - lane / 32, 1 - (lane / 16) % 2, 15 - lane % 16)))
+      p._2(i) = f32ToF16(bf16ToF32(window(i % 2)))
+  }.requiringBlock(LaunchBlock.x(64))
 
   def sharedExchange = kernel("quotedSharedExchange", params(input[Float]("data"), output[Float]("target"),
       value[Int]("count"))) { (data, target, count) =>

@@ -45,8 +45,12 @@ and short-circuit booleans retain device execution semantics. Typed launch
 arguments, validation, optimizers, inspectable CUDA C++, and NVRTC/PTX are reused.
 Explicit signatures remain required. This is an opt-in subset, not arbitrary
 Scala compilation: general loops, richer functional traversal, signature inference, host
-captures/calls, numeric conversions, vectors, and low-precision source types
-are deferred in this frontend. The existing DSL and annotation remain available.
+captures/calls and vectors are deferred in this frontend, and numeric conversions are
+limited to the four exact JVM spellings. `Float16` and `BFloat16` are storage element
+types for buffers, shared and local arrays: values enter through `f16ToF32`/`bf16ToF32`
+on a direct element read and leave through `f32ToF16`/`f32ToBF16` straight into an
+element write, with no 16-bit arithmetic, locals or comparisons. The existing DSL and
+annotation remain available.
 See the [frontend contract](frontend/README.md#quoted-scala-syntax-prototype).
 
 ### Shared Memory And Barriers
@@ -683,8 +687,8 @@ during staging. Use `let` to load once; ordinary reused expressions can reload.
 Host `Array[Float2]` and `Array[Float4]` copies pack components in x/y/z/w order
 using 8- and 16-byte elements respectively, with matching CUDA alignments.
 This copies JVM values into native storage, not JVM case-class object layouts.
-CUDA compilation needs the toolkit include directory for `vector_types.h`,
-supplied through `CompilerOptions.additionalNvrtcOptions` as `--include-path=...`.
+CUDA compilation needs the toolkit include directory for `vector_types.h`; the runtime
+resolves it automatically (see [Compilation artifacts and caches](#compilation-artifacts-and-caches)).
 By-value vector kernel parameters, unchecked scalar-buffer casts, automatic
 vectorization, and packed low-precision arithmetic are not provided by this API.
 
@@ -1372,20 +1376,24 @@ Fine-grained expression/operator spans remain a later increment.
 
 ### Compilation artifacts and caches
 
-Header-dependent kernels (for example, `Float16` with `cuda_fp16.h`) need an
-explicit toolkit include directory when NVRTC has no configured header search
-path. Pass it when generating the compilation artifact:
+Header-dependent kernels (for example, `Float16` with `cuda_fp16.h`, or vectors
+with `vector_types.h`) have their toolkit include directory resolved automatically
+when `NvrtcCompiler` or `NvrtcCompilationCache` compiles a generated module. The
+`flight4s.cuda.include.path` system property (the include directory itself) is
+tried first, then `CUDA_PATH` (the toolkit root, with `include` appended); the
+first directory holding every needed header wins. An explicit `--include-path=...`
+or `-I...` in `CompilerOptions.additionalNvrtcOptions` skips the lookup:
 
 ```scala
 import flight4s.core.codegen.{CompilerOptions, CudaCodegen}
-val include = java.nio.file.Path.of(sys.env("CUDA_PATH"), "include")
-val options = CompilerOptions(additionalNvrtcOptions = Vector(s"--include-path=$include"))
+val options = CompilerOptions(additionalNvrtcOptions = Vector("--include-path=/opt/cuda/include"))
 val generated = CudaCodegen.generate(kernelDefinition, options)
 ```
 
-`CUDA_PATH` is read by this application snippet, not implicitly by the compiler.
-Cache identity includes options but not filesystem header contents; invalidate
-affected caches if external headers change at the same path.
+When nothing provides the headers, compilation fails with
+`FLIGHT4S_TOOLKIT_HEADER_NOT_FOUND` and a log naming every directory tried.
+Cache identity includes the resolved options but not filesystem header contents;
+invalidate affected caches if external headers change at the same path.
 
 - **Identity:** A versioned canonical SHA-256 covers CUDA source and its
   generated/raw provenance, resolved options, target, compiler version,
@@ -1511,8 +1519,10 @@ ctest --test-dir native/build -C Release --output-on-failure
 ```
 
 See [native/README.md](native/README.md) for JNI and GPU integration tests.
-The half-header GPU test additionally requires `CUDA_PATH` to identify a toolkit
-containing `include/cuda_fp16.h`.
+GPU suites that use 16-bit or vector types (the low-precision, vector and
+half-header runtime suites and the frontend GPU fixtures) need `CUDA_PATH` or
+`-Dflight4s.cuda.include.path` to locate the toolkit headers, as described in
+"Compilation artifacts and caches" above.
 
 ## Coordinates
 
