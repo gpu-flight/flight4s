@@ -3,6 +3,7 @@ package flight4s.frontend
 import scala.annotation.experimental
 import flight4s.core.dsl.CudaDsl
 import flight4s.core.ir.*
+import flight4s.core.types.{BFloat16, Float16}
 
 /** Opt-in source syntax; marker operations must never execute on the host. */
 object ScalaKernel:
@@ -156,6 +157,13 @@ object ScalaKernel:
   def sqrt[T](value: T): T = markerOnly()
   def rsqrt[T](value: T): T = markerOnly()
   def tanh[T](value: T): T = markerOnly()
+
+  /** 16-bit storage conversions: widening takes a direct element read; narrowing feeds a direct element
+    * write and rounds to nearest even. */
+  def f16ToF32(value: Float16): Float = markerOnly()
+  def f32ToF16(value: Float): Float16 = markerOnly()
+  def bf16ToF32(value: BFloat16): Float = markerOnly()
+  def f32ToBF16(value: Float): BFloat16 = markerOnly()
 
   /** Lazy serial device traversal syntax, not a materialized Scala collection. */
   final class DeviceTraversal[T] private[frontend] ():

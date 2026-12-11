@@ -923,43 +923,21 @@ object CudaDsl:
     def u32ToF64(value: Expr[UInt])(using position: DslSourcePosition): Expr[Double] =
       Convert(value, F64, RoundingMode.NearestEven, SaturationMode.NoSaturation, position.span)
 
-    def f32ToF16(
-        value: Expr[Float],
-        rounding: RoundingMode = RoundingMode.NearestEven
+    def f32ToF16(value: Expr[Float], rounding: RoundingMode = RoundingMode.NearestEven)(using
+        position: DslSourcePosition
     ): Expr[Float16] =
-      Convert(
-        value = value,
-        valueType = F16,
-        rounding = rounding,
-        saturation = SaturationMode.NoSaturation
-      )
+      Convert(value, F16, rounding, SaturationMode.NoSaturation, position.span)
 
-    def f16ToF32(value: Expr[Float16]): Expr[Float] =
-      Convert(
-        value = value,
-        valueType = F32,
-        rounding = RoundingMode.NearestEven,
-        saturation = SaturationMode.NoSaturation
-      )
+    def f16ToF32(value: Expr[Float16])(using position: DslSourcePosition): Expr[Float] =
+      Convert(value, F32, RoundingMode.NearestEven, SaturationMode.NoSaturation, position.span)
 
-    def f32ToBF16(
-        value: Expr[Float],
-        rounding: RoundingMode = RoundingMode.NearestEven
+    def f32ToBF16(value: Expr[Float], rounding: RoundingMode = RoundingMode.NearestEven)(using
+        position: DslSourcePosition
     ): Expr[BFloat16] =
-      Convert(
-        value = value,
-        valueType = BF16,
-        rounding = rounding,
-        saturation = SaturationMode.NoSaturation
-      )
+      Convert(value, BF16, rounding, SaturationMode.NoSaturation, position.span)
 
-    def bf16ToF32(value: Expr[BFloat16]): Expr[Float] =
-      Convert(
-        value = value,
-        valueType = F32,
-        rounding = RoundingMode.NearestEven,
-        saturation = SaturationMode.NoSaturation
-      )
+    def bf16ToF32(value: Expr[BFloat16])(using position: DslSourcePosition): Expr[Float] =
+      Convert(value, F32, RoundingMode.NearestEven, SaturationMode.NoSaturation, position.span)
 
     def f32ToFP8E4M3(
         value: Expr[Float],

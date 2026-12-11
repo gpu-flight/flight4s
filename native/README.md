@@ -117,10 +117,12 @@ Run all Scala and native-enabled tests with the same property:
 sbt -Dflight4s.cuda.native.path=/absolute/path/to/flight4s_cuda test
 ```
 
-The half-precision range test additionally reads `CUDA_PATH` as the toolkit
-root and passes its `include` directory explicitly to NVRTC. That directory
-must contain `cuda_fp16.h`. This is test/application configuration, not implicit
-header discovery in the runtime compiler.
+GPU suites whose kernels use 16-bit or vector types need the CUDA toolkit
+headers (`cuda_fp16.h`, `cuda_bf16.h`, `vector_types.h`). The runtime compiler
+resolves them itself from `-Dflight4s.cuda.include.path=<include dir>` or from
+`CUDA_PATH` (the toolkit root); with neither set, those suites fail with
+`FLIGHT4S_TOOLKIT_HEADER_NOT_FOUND`. The half-precision range test still passes
+its include directory explicitly, which also remains supported.
 
 ## C++ Language Standard
 

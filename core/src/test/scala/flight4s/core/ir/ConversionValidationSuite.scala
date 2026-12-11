@@ -91,6 +91,21 @@ class ConversionValidationSuite extends FunSuite:
     assert(bfloat.contains("__float2bfloat16_ru(0x1.0p0f)"))
     assert(fp8.contains("__NV_SATFINITE, __NV_E4M3"))
 
+  test("public 16-bit helpers carry the caller's source span into Convert IR"):
+    val span = SourceSpan("Storage.scala", 7, 3, 7, 41)
+    val position = DslSourcePosition(span)
+    val half = literal(Float16.fromBits(0x3c00.toShort))
+    val brain = literal(BFloat16.fromBits(0x3f80.toShort))
+    val single = literal(1.5f)
+    assertEquals(convert.f16ToF32(half)(using position),
+      Convert(half, F32, RoundingMode.NearestEven, SaturationMode.NoSaturation, span))
+    assertEquals(convert.bf16ToF32(brain)(using position),
+      Convert(brain, F32, RoundingMode.NearestEven, SaturationMode.NoSaturation, span))
+    assertEquals(convert.f32ToF16(single, RoundingMode.TowardZero)(using position),
+      Convert(single, F16, RoundingMode.TowardZero, SaturationMode.NoSaturation, span))
+    assertEquals(convert.f32ToBF16(single)(using position),
+      Convert(single, BF16, RoundingMode.NearestEven, SaturationMode.NoSaturation, span))
+
   test("half conversion cannot silently ignore finite saturation"):
     val invalid = definition(Convert(literal(Float.PositiveInfinity), F16,
       RoundingMode.NearestEven, SaturationMode.SaturateFinite))

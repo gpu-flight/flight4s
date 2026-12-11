@@ -90,7 +90,7 @@ class ScalaKernelLocalArrayCompilerSuite extends FunSuite:
     rejected("if p._3 > 0 then { val window = localArray[Float](4); p._2(0) = window(0) }", "outside branches and loops")
     rejected("val window = if p._3 > 0 then localArray[Float](4) else localArray[Float](8); p._2(0) = window(0)",
       "direct localArray declaration or immutable alias")
-    rejected("val window = localArray[Long](4); p._2(0) = 1.0f", "Int, Float, Double and Boolean elements only")
+    rejected("val window = localArray[Long](4); p._2(0) = 1.0f", "Int, Float, Double, Boolean, Float16 and BFloat16 elements only")
 
   test("host calls fail on local array markers"):
     intercept[IllegalStateException](ScalaKernel.localArray[Float](4))

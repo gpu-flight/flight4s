@@ -28,10 +28,25 @@ private[frontend] object ScalaKernelMacro:
       Vector(TypeRepr.of[Int], TypeRepr.of[Float], TypeRepr.of[Double], TypeRepr.of[Boolean])
         .exists(_ =:= tpe.widen.dealias)
 
+    def lowPrecision(tpe: TypeRepr): Boolean =
+      Vector(TypeRepr.of[Float16], TypeRepr.of[BFloat16]).exists(_ =:= tpe.widen.dealias)
+
+    // Storage only: 16-bit values stay outside primitive() so every value path keeps failing closed.
+    def storageElement(tpe: TypeRepr): Boolean = primitive(tpe) || lowPrecision(tpe)
+
+    val lowPrecisionFlow = "ScalaKernel Float16 and BFloat16 values must flow from an element read straight into " +
+      "f16ToF32 or bf16ToF32, or from f32ToF16 or f32ToBF16 straight into an element write; 16-bit locals, copies, " +
+      "comparisons and host conversions are not supported"
+
     val namedTupleSymbol = TypeRepr.of[(field: Int)].typeSymbol
     def tupleValueType(tpe: TypeRepr): TypeRepr = tpe.widen.dealias match
       case AppliedType(constructor, List(_, values)) if constructor.typeSymbol == namedTupleSymbol => values
       case other => other
+
+    def carriesLowPrecision(tpe: TypeRepr): Boolean =
+      lowPrecision(tpe) || (tupleValueType(tpe) <:< TypeRepr.of[Tuple] && (tupleValueType(tpe).widen.dealias match
+        case AppliedType(_, fields) => fields.exists(carriesLowPrecision)
+        case _ => false))
 
     def tupleElements(tpe: TypeRepr): List[TypeRepr] = tpe.dealias.asType match
       case '[EmptyTuple] => Nil
@@ -41,9 +56,11 @@ private[frontend] object ScalaKernelMacro:
     val parameterTypes = tupleElements(TypeRepr.of[Params])
     parameterTypes.foreach { tpe => tpe.asType match
       case '[ScalarParam[t]] if primitive(TypeRepr.of[t]) => ()
-      case '[BufferParam[t, mode]] if primitive(TypeRepr.of[t]) &&
+      case '[ScalarParam[t]] if lowPrecision(TypeRepr.of[t]) => report.errorAndAbort(lowPrecisionFlow, body)
+      case '[BufferParam[t, mode]] if storageElement(TypeRepr.of[t]) &&
           (TypeRepr.of[mode] =:= TypeRepr.of[ReadOnly] || TypeRepr.of[mode] =:= TypeRepr.of[ReadWrite]) => ()
-      case _ => report.errorAndAbort("ScalaKernel supports Int, Float, Double and Boolean parameters only", body)
+      case _ => report.errorAndAbort("ScalaKernel supports Int, Float, Double and Boolean scalar parameters and " +
+        "Int, Float, Double, Boolean, Float16 and BFloat16 buffer parameters only", body)
     }
 
     def valueType[T: Type](using Quotes): Expr[CudaType[T]] =
@@ -54,6 +71,12 @@ private[frontend] object ScalaKernelMacro:
         case '[Boolean] => '{ Bool }
         case _ => report.errorAndAbort("ScalaKernel supports Int, Float, Double and Boolean values only", body)
       result.asExprOf[CudaType[T]]
+
+    // Used only by buffer, shared and local array declarations, never by value paths.
+    def storageType[T: Type](using Quotes): Expr[CudaType[T]] = Type.of[T] match
+      case '[Float16] => '{ F16 }.asExprOf[CudaType[T]]
+      case '[BFloat16] => '{ BF16 }.asExprOf[CudaType[T]]
+      case _ => valueType[T]
 
     def span(position: Position)(using Quotes): Expr[SourceSpan] =
       '{ SourceSpan(${Expr(position.sourceFile.path)}, ${Expr(position.startLine + 1)},
@@ -138,6 +161,12 @@ private[frontend] object ScalaKernelMacro:
     val deviceMathMethods = Vector("exp", "log", "sqrt", "rsqrt", "tanh").map { name =>
       name -> TypeRepr.of[ScalaKernel.type].typeSymbol.methodMember(name)
     }
+    val wideningMethods = Vector(TypeRepr.of[Float16] -> "f16ToF32", TypeRepr.of[BFloat16] -> "bf16ToF32").map {
+      (element, name) => element -> TypeRepr.of[ScalaKernel.type].typeSymbol.methodMember(name)
+    }
+    val narrowingMethods = Vector(TypeRepr.of[Float16] -> "f32ToF16", TypeRepr.of[BFloat16] -> "f32ToBF16").map {
+      (element, name) => element -> TypeRepr.of[ScalaKernel.type].typeSymbol.methodMember(name)
+    }
     val localStorageSymbol = TypeRepr.of[ScalaKernel.DeviceLocalArray[Any]].typeSymbol
     val localReadMethods = localStorageSymbol.methodMember("apply")
     val localWriteMethods = localStorageSymbol.methodMember("update")
@@ -181,6 +210,22 @@ private[frontend] object ScalaKernelMacro:
       case reference: Ident if methods.contains(reference.symbol) => Some(Nil)
       case selection: Select if methods.contains(selection.symbol) && receiver(selection.qualifier) => Some(Nil)
       case _ => None
+
+    def conversionArguments(term: Term, table: Vector[(TypeRepr, List[Symbol])]): Option[(TypeRepr, Term)] =
+      table.iterator.flatMap { (element, methods) =>
+        markerArguments(term, methods).collect { case List(List(value)) => (element, value) }
+      }.nextOption()
+
+    // Diagnostics only: finds a 16-bit term outside a widening marker, which validates its own argument.
+    def strayLowPrecision(term: Term): Boolean =
+      val search = new TreeAccumulator[Boolean]:
+        def foldTree(found: Boolean, tree: Tree)(owner: Symbol): Boolean =
+          if found then true
+          else tree match
+            case candidate: Term if conversionArguments(candidate, wideningMethods).isDefined => false
+            case candidate: Term if lowPrecision(candidate.tpe) => true
+            case _ => foldOverTree(found, tree)(owner)
+      search.foldTree(false, term)(Symbol.spliceOwner)
 
     val rangeForeachMethods = TypeRepr.of[scala.collection.immutable.Range].typeSymbol.methodMember("foreach")
     val filteredRangeType = TypeRepr.of[scala.collection.WithFilter[Int, Iterable]]
@@ -262,6 +307,7 @@ private[frontend] object ScalaKernelMacro:
 
     def elementTypes(tpe: TypeRepr, source: Term): List[TypeRepr] =
       if primitive(tpe) then List(tpe)
+      else if carriesLowPrecision(tpe) then report.errorAndAbort(lowPrecisionFlow, source.pos)
       else if tupleValueType(tpe) <:< TypeRepr.of[Tuple] then
         val fields = tupleElements(tupleValueType(tpe))
         tpe.widen.dealias match
@@ -353,6 +399,8 @@ private[frontend] object ScalaKernelMacro:
       val source = unwrapped(term)
       val sourceType = source.tpe.widen.dealias
       if !(sourceType <:< TypeRepr.of[T]) || !primitive(TypeRepr.of[T]) then
+        if lowPrecision(sourceType) || lowPrecision(TypeRepr.of[T]) || strayLowPrecision(source) then
+          report.errorAndAbort(lowPrecisionFlow, source.pos)
         report.errorAndAbort("ScalaKernel requires matching primitive operand types; numeric conversions are not supported yet", source.pos)
       val location = span(source.pos)
       val cudaType = valueType[T]
@@ -379,6 +427,15 @@ private[frontend] object ScalaKernelMacro:
               case "sqrt" => '{ CudaDsl.sqrt[T]($operand)(using $instance, ${position(source)}) }
               case "rsqrt" => '{ CudaDsl.rsqrt[T]($operand)(using $instance, ${position(source)}) }
               case _ => '{ CudaDsl.tanh[T]($operand)(using $instance, ${position(source)}) }
+          case _ if conversionArguments(source, wideningMethods).isDefined =>
+            val (element, argument) = conversionArguments(source, wideningMethods).get
+            val widened = element.asType match
+              case '[Float16] =>
+                '{ CudaDsl.convert.f16ToF32(${elementRead[Float16](argument, env, bindings)})(using ${position(source)}) }
+              case '[BFloat16] =>
+                '{ CudaDsl.convert.bf16ToF32(${elementRead[BFloat16](argument, env, bindings)})(using ${position(source)}) }
+              case _ => report.errorAndAbort(lowPrecisionFlow, source.pos)
+            widened.asExprOf[DeviceExpr[T]]
           case _ if markerArguments(source, warpReduceMethods).isDefined ||
               markerArguments(source, warpTreeMethods).isDefined =>
             report.errorAndAbort("ScalaKernel warp reductions must directly initialize a primitive val or var; embedded reductions are not supported yet", source.pos)
@@ -450,13 +507,89 @@ private[frontend] object ScalaKernelMacro:
             case Some((selection, arguments)) if
                 Set("scala.Int", "scala.Float", "scala.Double", "scala.Boolean", "scala.Any").contains(selection.symbol.owner.fullName) =>
               primitiveOperation[T](selection, arguments.flatten, source, env, bindings)
-            case _ => report.errorAndAbort(
-              s"ScalaKernel does not translate this expression, host/helper calls or captures: ${source.show}", source.pos)
+            case _ =>
+              if strayLowPrecision(source) then report.errorAndAbort(lowPrecisionFlow, source.pos)
+              report.errorAndAbort(
+                s"ScalaKernel does not translate this expression, host/helper calls or captures: ${source.show}", source.pos)
+
+    // Builds the place from the handle's own element type; anything but a direct element read fails closed.
+    def elementRead[E: Type](term: Term, env: Environment, bindings: Expr[Params])(using Quotes): Expr[DeviceExpr[E]] =
+      val source = unwrapped(term)
+      val location = span(source.pos)
+      def matching(element: TypeRepr): Boolean = element =:= TypeRepr.of[E]
+      invocation(source) match
+        case Some((selection, List(List(index)))) if readMethods.contains(selection.symbol) =>
+          val array = binding(selection.qualifier, env, bindings).getOrElse(
+            report.errorAndAbort("device array access must reference a kernel parameter", selection.pos))
+          array.handle.tpe.widen.asType match
+            case '[BufferParam[t, mode]] if matching(TypeRepr.of[t]) =>
+              val handle = array.handle.asExprOf[BufferParam[E, mode]]
+              val offset = expression[Int](index, env, bindings)
+              '{ Load(BufferElement[E, mode]($handle.name, $offset, $handle.valueType, $location), $location) }
+            case _ => report.errorAndAbort(lowPrecisionFlow, source.pos)
+        case Some((selection, List(List(index)))) if sharedReadMethods.contains(selection.symbol) ||
+            dynamicReadMethods.contains(selection.symbol) =>
+          val array = binding(selection.qualifier, env, bindings).getOrElse(
+            report.errorAndAbort("shared array reads must reference a declared shared array or immutable alias", selection.pos))
+          array.handle.tpe.widen.asType match
+            case '[SharedArray[t, Rank1]] if matching(TypeRepr.of[t]) =>
+              val handle = array.handle.asExprOf[SharedArray[E, Rank1]]
+              val offset = expression[Int](index, env, bindings)
+              '{ Load(SharedElement($handle.name, Vector($offset), $handle.valueType, $location), $location) }
+            case _ => report.errorAndAbort(lowPrecisionFlow, source.pos)
+        case Some((selection, List(List(index)))) if localReadMethods.contains(selection.symbol) =>
+          val array = binding(selection.qualifier, env, bindings).getOrElse(
+            report.errorAndAbort("ScalaKernel local array accesses must reference a declared local array or immutable alias", selection.pos))
+          array.handle.tpe.widen.asType match
+            case '[LocalArray[t]] if matching(TypeRepr.of[t]) =>
+              val handle = array.handle.asExprOf[LocalArray[E]]
+              val offset = expression[Int](index, env, bindings)
+              '{ Load(LocalArrayElement($handle.name, $offset, $handle.valueType, $location), $location) }
+            case _ => report.errorAndAbort(lowPrecisionFlow, source.pos)
+        case Some((selection, List(List(row, column)))) if shared2ReadMethods.contains(selection.symbol) =>
+          val array = binding(selection.qualifier, env, bindings).getOrElse(
+            report.errorAndAbort("shared array reads must reference a declared shared array or immutable alias", selection.pos))
+          array.handle.tpe.widen.asType match
+            case '[SharedArray[t, Rank2]] if matching(TypeRepr.of[t]) =>
+              val handle = array.handle.asExprOf[SharedArray[E, Rank2]]
+              val rowOffset = expression[Int](row, env, bindings)
+              val columnOffset = expression[Int](column, env, bindings)
+              '{ Load(SharedElement($handle.name, Vector($rowOffset, $columnOffset), $handle.valueType, $location), $location) }
+            case _ => report.errorAndAbort(lowPrecisionFlow, source.pos)
+        case Some((selection, List(List(layer, row, column)))) if shared3ReadMethods.contains(selection.symbol) =>
+          val array = binding(selection.qualifier, env, bindings).getOrElse(
+            report.errorAndAbort("shared array reads must reference a declared shared array or immutable alias", selection.pos))
+          array.handle.tpe.widen.asType match
+            case '[SharedArray[t, Rank3]] if matching(TypeRepr.of[t]) =>
+              val handle = array.handle.asExprOf[SharedArray[E, Rank3]]
+              val layerOffset = expression[Int](layer, env, bindings)
+              val rowOffset = expression[Int](row, env, bindings)
+              val columnOffset = expression[Int](column, env, bindings)
+              '{ Load(SharedElement($handle.name, Vector($layerOffset, $rowOffset, $columnOffset), $handle.valueType, $location), $location) }
+            case _ => report.errorAndAbort(lowPrecisionFlow, source.pos)
+        case _ => report.errorAndAbort(lowPrecisionFlow, source.pos)
+
+    // A 16-bit element accepts only its own narrowing marker; the marker is matched before anything is translated.
+    def storedValue[t: Type](value: Term, env: Environment, bindings: Expr[Params])(using Quotes): Expr[DeviceExpr[t]] =
+      if !lowPrecision(TypeRepr.of[t]) then expression[t](value, env, bindings)
+      else
+        val source = unwrapped(value)
+        conversionArguments(source, narrowingMethods) match
+          case Some((element, argument)) if element =:= TypeRepr.of[t] =>
+            val narrowed = element.asType match
+              case '[Float16] => '{ CudaDsl.convert.f32ToF16(${expression[Float](argument, env, bindings)},
+                RoundingMode.NearestEven)(using ${position(source)}) }
+              case '[BFloat16] => '{ CudaDsl.convert.f32ToBF16(${expression[Float](argument, env, bindings)},
+                RoundingMode.NearestEven)(using ${position(source)}) }
+              case _ => report.errorAndAbort(lowPrecisionFlow, source.pos)
+            narrowed.asExprOf[DeviceExpr[t]]
+          case _ => report.errorAndAbort(lowPrecisionFlow, source.pos)
 
     def primitiveOperation[T: Type](selection: Select, arguments: List[Term], source: Term,
         env: Environment, bindings: Expr[Params])(using Quotes): Expr[DeviceExpr[T]] =
       val location = span(source.pos)
       val operandType = selection.qualifier.tpe.widen.dealias
+      if lowPrecision(operandType) then report.errorAndAbort(lowPrecisionFlow, source.pos)
       val numeric = !(operandType =:= TypeRepr.of[Boolean])
       val arithmetic = Map("+" -> BinaryOperator.Add, "-" -> BinaryOperator.Subtract,
         "*" -> BinaryOperator.Multiply, "/" -> BinaryOperator.Divide, "%" -> BinaryOperator.Remainder,
@@ -1226,7 +1359,7 @@ private[frontend] object ScalaKernelMacro:
               case '[BufferParam[t, ReadWrite]] =>
                 val handle = array.handle.asExprOf[BufferParam[t, ReadWrite]]
                 val offset = expression[Int](index, env, bindings)
-                val initial = expression[t](value, env, bindings)
+                val initial = storedValue[t](value, env, bindings)
                 '{ CudaDsl.:=[t, Global](BufferElement[t, ReadWrite]($handle.name, $offset,
                     $handle.valueType, $location))($initial)(using $builder, ${position(source)}) }
               case _ => report.errorAndAbort("ScalaKernel writes require an output buffer", source.pos)
@@ -1238,7 +1371,7 @@ private[frontend] object ScalaKernelMacro:
               case '[SharedArray[t, Rank1]] =>
                 val handle = array.handle.asExprOf[SharedArray[t, Rank1]]
                 val offset = expression[Int](index, env, bindings)
-                val initial = expression[t](value, env, bindings)
+                val initial = storedValue[t](value, env, bindings)
                 '{ CudaDsl.:=[t, Shared](SharedElement($handle.name, Vector($offset),
                     $handle.valueType, $location))($initial)(using $builder, ${position(source)}) }
               case _ => report.errorAndAbort("shared array writes require shared storage", selection.pos)
@@ -1249,7 +1382,7 @@ private[frontend] object ScalaKernelMacro:
               case '[LocalArray[t]] =>
                 val handle = array.handle.asExprOf[LocalArray[t]]
                 val offset = expression[Int](index, env, bindings)
-                val initial = expression[t](value, env, bindings)
+                val initial = storedValue[t](value, env, bindings)
                 '{ CudaDsl.:=[t, Local](LocalArrayElement($handle.name, $offset,
                     $handle.valueType, $location))($initial)(using $builder, ${position(source)}) }
               case _ => report.errorAndAbort("ScalaKernel local array accesses require local storage", selection.pos)
@@ -1261,7 +1394,7 @@ private[frontend] object ScalaKernelMacro:
                 val handle = array.handle.asExprOf[SharedArray[t, Rank2]]
                 val rowOffset = expression[Int](row, env, bindings)
                 val columnOffset = expression[Int](column, env, bindings)
-                val initial = expression[t](value, env, bindings)
+                val initial = storedValue[t](value, env, bindings)
                 '{ CudaDsl.:=[t, Shared](SharedElement($handle.name, Vector($rowOffset, $columnOffset),
                     $handle.valueType, $location))($initial)(using $builder, ${position(source)}) }
               case _ => report.errorAndAbort("shared array writes require shared storage", selection.pos)
@@ -1274,7 +1407,7 @@ private[frontend] object ScalaKernelMacro:
                 val layerOffset = expression[Int](layer, env, bindings)
                 val rowOffset = expression[Int](row, env, bindings)
                 val columnOffset = expression[Int](column, env, bindings)
-                val initial = expression[t](value, env, bindings)
+                val initial = storedValue[t](value, env, bindings)
                 '{ CudaDsl.:=[t, Shared](SharedElement($handle.name, Vector($layerOffset, $rowOffset, $columnOffset),
                     $handle.valueType, $location))($initial)(using $builder, ${position(source)}) }
               case _ => report.errorAndAbort("shared array writes require shared storage", selection.pos)
@@ -1319,12 +1452,12 @@ private[frontend] object ScalaKernelMacro:
                   val root = sharedRoot.getOrElse(report.errorAndAbort(
                     "ScalaKernel shared arrays must be declared outside branches and loops", value.pos))
                   declaredType.asType match
-                    case '[ScalaKernel.DeviceDynamicSharedArray[t]] if primitive(TypeRepr.of[t]) =>
+                    case '[ScalaKernel.DeviceDynamicSharedArray[t]] if storageElement(TypeRepr.of[t]) =>
                       '{
-                        val handle = CudaDsl.dynamicSharedArray[t]()(using ${valueType[t]}, $root, ${position(value)})
+                        val handle = CudaDsl.dynamicSharedArray[t]()(using ${storageType[t]}, $root, ${position(value)})
                         ${next(tail, result, current.updated(value.symbol, Binding('handle.asTerm)))}
                       }
-                    case _ => report.errorAndAbort("ScalaKernel shared arrays support Int, Float, Double and Boolean elements only", value.pos)
+                    case _ => report.errorAndAbort("ScalaKernel shared arrays support Int, Float, Double, Boolean, Float16 and BFloat16 elements only", value.pos)
                 case _ => report.errorAndAbort("ScalaKernel shared arrays require a direct dynamicSharedArray declaration or immutable alias", rhs.pos)
           else if sharedMarker.isDefined then
             val (declarationMethods, markerName, rank) = sharedMarker.get
@@ -1340,22 +1473,22 @@ private[frontend] object ScalaKernelMacro:
                     case _ => report.errorAndAbort("ScalaKernel shared array sizes must be positive compile-time Int constants", dimension.pos)
                   }
                   declaredType.asType match
-                    case '[ScalaKernel.DeviceSharedArray[t]] if rank == 1 && primitive(TypeRepr.of[t]) =>
+                    case '[ScalaKernel.DeviceSharedArray[t]] if rank == 1 && storageElement(TypeRepr.of[t]) =>
                       '{
-                        val handle = CudaDsl.sharedArray[t](${Expr(counts(0))})(using ${valueType[t]}, $root, ${position(value)})
+                        val handle = CudaDsl.sharedArray[t](${Expr(counts(0))})(using ${storageType[t]}, $root, ${position(value)})
                         ${next(tail, result, current.updated(value.symbol, Binding('handle.asTerm)))}
                       }
-                    case '[ScalaKernel.DeviceSharedArray2D[t]] if rank == 2 && primitive(TypeRepr.of[t]) =>
+                    case '[ScalaKernel.DeviceSharedArray2D[t]] if rank == 2 && storageElement(TypeRepr.of[t]) =>
                       '{
-                        val handle = CudaDsl.sharedArray2D[t](${Expr(counts(0))}, ${Expr(counts(1))})(using ${valueType[t]}, $root, ${position(value)})
+                        val handle = CudaDsl.sharedArray2D[t](${Expr(counts(0))}, ${Expr(counts(1))})(using ${storageType[t]}, $root, ${position(value)})
                         ${next(tail, result, current.updated(value.symbol, Binding('handle.asTerm)))}
                       }
-                    case '[ScalaKernel.DeviceSharedArray3D[t]] if rank == 3 && primitive(TypeRepr.of[t]) =>
+                    case '[ScalaKernel.DeviceSharedArray3D[t]] if rank == 3 && storageElement(TypeRepr.of[t]) =>
                       '{
-                        val handle = CudaDsl.sharedArray3D[t](${Expr(counts(0))}, ${Expr(counts(1))}, ${Expr(counts(2))})(using ${valueType[t]}, $root, ${position(value)})
+                        val handle = CudaDsl.sharedArray3D[t](${Expr(counts(0))}, ${Expr(counts(1))}, ${Expr(counts(2))})(using ${storageType[t]}, $root, ${position(value)})
                         ${next(tail, result, current.updated(value.symbol, Binding('handle.asTerm)))}
                       }
-                    case _ => report.errorAndAbort("ScalaKernel shared arrays support Int, Float, Double and Boolean elements only", value.pos)
+                    case _ => report.errorAndAbort("ScalaKernel shared arrays support Int, Float, Double, Boolean, Float16 and BFloat16 elements only", value.pos)
                 case _ => report.errorAndAbort(s"ScalaKernel shared arrays require a direct $markerName declaration or immutable alias", rhs.pos)
           else if ranked(localStorageSymbol) then
             if mutable then report.errorAndAbort("ScalaKernel local array bindings must be immutable", value.pos)
@@ -1370,12 +1503,12 @@ private[frontend] object ScalaKernelMacro:
                     case Literal(IntConstant(count)) if count > 0 => count
                     case _ => report.errorAndAbort("ScalaKernel local array sizes must be positive compile-time Int constants", size.pos)
                   declaredType.asType match
-                    case '[ScalaKernel.DeviceLocalArray[t]] if primitive(TypeRepr.of[t]) =>
+                    case '[ScalaKernel.DeviceLocalArray[t]] if storageElement(TypeRepr.of[t]) =>
                       '{
-                        val handle = CudaDsl.localArray[t](${Expr(count)})(using ${valueType[t]}, $root, ${position(value)})
+                        val handle = CudaDsl.localArray[t](${Expr(count)})(using ${storageType[t]}, $root, ${position(value)})
                         ${next(tail, result, current.updated(value.symbol, Binding('handle.asTerm)))}
                       }
-                    case _ => report.errorAndAbort("ScalaKernel local arrays support Int, Float, Double and Boolean elements only", value.pos)
+                    case _ => report.errorAndAbort("ScalaKernel local arrays support Int, Float, Double, Boolean, Float16 and BFloat16 elements only", value.pos)
                 case _ => report.errorAndAbort("ScalaKernel local arrays require a direct localArray declaration or immutable alias", rhs.pos)
           else if ranked(deviceAtomicSymbol) || ranked(scopedAtomicSymbol) then
             report.errorAndAbort("ScalaKernel atomic views must be consumed immediately by one atomic operation", value.pos)
@@ -1416,7 +1549,9 @@ private[frontend] object ScalaKernelMacro:
               report.errorAndAbort(s"buffer aliases must reference kernel parameters: ${rhs.show}", rhs.pos))
             next(tail, result, current.updated(value.symbol, original))
           else
-            if !primitive(declaredType) then report.errorAndAbort("ScalaKernel supports primitive locals and immutable buffer aliases only", value.pos)
+            if !primitive(declaredType) then
+              if carriesLowPrecision(declaredType) || strayLowPrecision(rhs) then report.errorAndAbort(lowPrecisionFlow, value.pos)
+              report.errorAndAbort("ScalaKernel supports primitive locals and immutable buffer aliases only", value.pos)
             declaredType.asType match
               case '[t] =>
                 initializer[t](rhs, current, bindings, builder) { initial =>

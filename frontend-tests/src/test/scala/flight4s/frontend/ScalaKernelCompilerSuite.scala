@@ -491,7 +491,7 @@ class ScalaKernelCompilerSuite extends FunSuite:
     rejected(factory("p._2(0) = if p._3 > 0 then { p._2(1) = 7; 1 } else 0"), "expression blocks")
 
   test("unsupported existing CUDA value types are rejected at the frontend boundary"):
-    rejected(factory("()", parameters = "output[flight4s.core.types.Float4](\"target\")"), "parameters only")
+    rejected(factory("()", parameters = "output[flight4s.core.types.Float4](\"target\")"), "buffer parameters only")
 
   test("non-literal kernel functions are rejected and markers fail outside capture"):
     val fixture = factory("()", "val body: ((DeviceArray[Int, flight4s.core.ir.ReadOnly], DeviceArray[Int, flight4s.core.ir.ReadWrite], Int)) => Unit = _ => ()")

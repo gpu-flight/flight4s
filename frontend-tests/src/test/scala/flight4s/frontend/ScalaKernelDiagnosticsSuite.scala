@@ -57,4 +57,11 @@ class ScalaKernelDiagnosticsSuite extends FunSuite:
   test("storage boundaries reject with their documented diagnostics"):
     rejected("val window = localArray[Float](p._3); p._2(0) = 1.0f", "positive compile-time Int constants")
     rejected("if p._3 > 0 then { val tile = sharedArray[Float](4); p._2(0) = tile(0) }", "outside branches and loops")
-    rejected("val window = localArray[Long](2); p._2(0) = 1.0f", "Int, Float, Double and Boolean")
+    rejected("val window = localArray[Long](2); p._2(0) = 1.0f", "Int, Float, Double, Boolean, Float16 and BFloat16 elements only")
+    rejected("p._2(0) = 1.0f", "buffer parameters only",
+      parameters = "input[flight4s.core.types.Float8E4M3](\"data\"), output[Float](\"target\")")
+    rejected("val total = deviceRange(0, p._3).foldLeft(0L)((state, i) => state); p._2(0) = 1.0f", "primitive locals")
+
+  test("low-precision boundaries reject with their documented diagnostics"):
+    rejected("val h = p._1(0); p._2(0) = 1.0f", "straight into f16ToF32 or bf16ToF32",
+      "import flight4s.core.types.Float16", "input[Float16](\"data\"), output[Float](\"target\"), value[Int](\"count\")")
