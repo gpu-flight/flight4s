@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <new>
 #include <stdexcept>
 
@@ -35,11 +36,22 @@ class CublasLtJniAdapter final {
       : results_(environment) {}
 
   [[nodiscard]] jobject create_handle(jlong context_handle) const {
-    const auto result = blas_.create_handle(
-        from_java_handle<CUcontext>(context_handle));
-    return results_.driver_result(
-        result.status,
-        to_java_handle(result.handle));
+    const auto context = from_java_handle<CUcontext>(context_handle);
+    const auto result = blas_.create_handle(context);
+    try {
+      auto java_result = results_.driver_result(
+          result.status,
+          to_java_handle(result.handle));
+      if (java_result == nullptr && result.handle != nullptr) {
+        release_handle_after_jni_failure(context, result.handle);
+      }
+      return java_result;
+    } catch (...) {
+      if (result.handle != nullptr) {
+        release_handle_after_jni_failure(context, result.handle);
+      }
+      throw;
+    }
   }
 
   [[nodiscard]] jobject destroy_handle(
@@ -65,9 +77,11 @@ class CublasLtJniAdapter final {
       jlong c_address,
       jlong workspace_address,
       jlong workspace_bytes) const {
-    if (workspace_bytes < 0) {
+    if (workspace_bytes < 0 ||
+        static_cast<std::uint64_t>(workspace_bytes) >
+            std::numeric_limits<std::size_t>::max()) {
       throw std::invalid_argument(
-          "GEMM workspace size must not be negative");
+          "GEMM workspace size must be non-negative and fit in size_t");
     }
     const auto status = blas_.execute_gemm_f32(
         from_java_handle<CUcontext>(context_handle),
@@ -87,6 +101,15 @@ class CublasLtJniAdapter final {
   }
 
  private:
+  void release_handle_after_jni_failure(
+      CUcontext context,
+      cublasLtHandle_t handle) const noexcept {
+    try {
+      (void)blas_.destroy_handle(context, handle);
+    } catch (...) {
+    }
+  }
+
   flight4s::cuda::CublasLtGemm blas_;
   flight4s::jni::CudaJniResultFactory results_;
 };
@@ -107,6 +130,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_createBlasHandle(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -127,6 +152,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_destroyBlasHandle(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -170,6 +197,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_executeGemmF32(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }

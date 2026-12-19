@@ -46,7 +46,12 @@ class CudaDriverJniAdapter final {
       jint device_ordinal) const {
     const auto result =
         driver_.retain_primary_context(device_ordinal);
-    return results_.context_result(result);
+    return wrap_allocated_result(
+        [&]() { return results_.context_result(result); },
+        result.context != nullptr,
+        [&]() {
+          static_cast<void>(driver_.release_primary_context(device_ordinal));
+        });
   }
 
   [[nodiscard]] jobject release_primary_context(
@@ -70,12 +75,18 @@ class CudaDriverJniAdapter final {
     if (has_exception()) {
       return nullptr;
     }
-    const auto result = driver_.load_ptx(
-        from_java_handle<CUcontext>(context_handle),
-        bytes);
-    return results_.driver_result(
-        result.status,
-        to_java_handle(result.module));
+    const auto context = from_java_handle<CUcontext>(context_handle);
+    const auto result = driver_.load_ptx(context, bytes);
+    return wrap_allocated_result(
+        [&]() {
+          return results_.driver_result(
+              result.status,
+              to_java_handle(result.module));
+        },
+        result.module != nullptr,
+        [&]() {
+          static_cast<void>(driver_.unload_module(context, result.module));
+        });
   }
 
   [[nodiscard]] jobject unload_module(
@@ -123,12 +134,20 @@ class CudaDriverJniAdapter final {
       throw std::invalid_argument(
           "unsupported CUDA stream flags");
     }
+    const auto context = from_java_handle<CUcontext>(context_handle);
     const auto result = driver_.create_stream(
-        from_java_handle<CUcontext>(context_handle),
+        context,
         static_cast<std::uint32_t>(flags));
-    return results_.driver_result(
-        result.status,
-        to_java_handle(result.stream));
+    return wrap_allocated_result(
+        [&]() {
+          return results_.driver_result(
+              result.status,
+              to_java_handle(result.stream));
+        },
+        result.stream != nullptr,
+        [&]() {
+          static_cast<void>(driver_.destroy_stream(context, result.stream));
+        });
   }
 
   [[nodiscard]] jobject destroy_stream(
@@ -158,12 +177,20 @@ class CudaDriverJniAdapter final {
       throw std::invalid_argument(
           "unsupported CUDA event flags");
     }
+    const auto context = from_java_handle<CUcontext>(context_handle);
     const auto result = driver_.create_event(
-        from_java_handle<CUcontext>(context_handle),
+        context,
         static_cast<std::uint32_t>(flags));
-    return results_.driver_result(
-        result.status,
-        to_java_handle(result.event));
+    return wrap_allocated_result(
+        [&]() {
+          return results_.driver_result(
+              result.status,
+              to_java_handle(result.event));
+        },
+        result.event != nullptr,
+        [&]() {
+          static_cast<void>(driver_.destroy_event(context, result.event));
+        });
   }
 
   [[nodiscard]] jobject destroy_event(
@@ -265,23 +292,39 @@ class CudaDriverJniAdapter final {
   [[nodiscard]] jobject end_stream_capture(
       jlong context_handle,
       jlong stream_handle) const {
+    const auto context = from_java_handle<CUcontext>(context_handle);
     const auto result = driver_.end_stream_capture(
-        from_java_handle<CUcontext>(context_handle),
+        context,
         from_java_handle<CUstream>(stream_handle));
-    return results_.driver_result(
-        result.status,
-        to_java_handle(result.graph));
+    return wrap_allocated_result(
+        [&]() {
+          return results_.driver_result(
+              result.status,
+              to_java_handle(result.graph));
+        },
+        result.graph != nullptr,
+        [&]() {
+          static_cast<void>(driver_.destroy_graph(context, result.graph));
+        });
   }
 
   [[nodiscard]] jobject instantiate_graph(
       jlong context_handle,
       jlong graph_handle) const {
+    const auto context = from_java_handle<CUcontext>(context_handle);
     const auto result = driver_.instantiate_graph(
-        from_java_handle<CUcontext>(context_handle),
+        context,
         from_java_handle<CUgraph>(graph_handle));
-    return results_.driver_result(
-        result.status,
-        to_java_handle(result.exec));
+    return wrap_allocated_result(
+        [&]() {
+          return results_.driver_result(
+              result.status,
+              to_java_handle(result.exec));
+        },
+        result.exec != nullptr,
+        [&]() {
+          static_cast<void>(driver_.destroy_graph_exec(context, result.exec));
+        });
   }
 
   [[nodiscard]] jobject launch_graph(
@@ -320,12 +363,21 @@ class CudaDriverJniAdapter final {
       throw std::invalid_argument(
           "CUDA allocation size must be positive");
     }
+    const auto context = from_java_handle<CUcontext>(context_handle);
     const auto result = driver_.allocate_device_memory(
-        from_java_handle<CUcontext>(context_handle),
+        context,
         static_cast<std::uint64_t>(size_bytes));
-    return results_.driver_result(
-        result.status,
-        to_java_device_address(result.address));
+    return wrap_allocated_result(
+        [&]() {
+          return results_.driver_result(
+              result.status,
+              to_java_device_address(result.address));
+        },
+        result.address != 0,
+        [&]() {
+          static_cast<void>(
+              driver_.free_device_memory(context, result.address));
+        });
   }
 
   [[nodiscard]] jobject free_device_memory(
@@ -401,7 +453,8 @@ class CudaDriverJniAdapter final {
     const auto view = flight4s::jni::DirectBufferView::require_exact(
         environment_,
         destination,
-        "host copy destination");
+        "host copy destination",
+        true);
     if (has_exception()) {
       return nullptr;
     }
@@ -427,7 +480,8 @@ class CudaDriverJniAdapter final {
     const auto view = flight4s::jni::DirectBufferView::require_exact(
         environment_,
         destination,
-        "async host copy destination");
+        "async host copy destination",
+        true);
     if (has_exception()) {
       return nullptr;
     }
@@ -444,6 +498,31 @@ class CudaDriverJniAdapter final {
  private:
   [[nodiscard]] bool has_exception() const noexcept {
     return environment_->ExceptionCheck() == JNI_TRUE;
+  }
+
+  template <typename BuildResult, typename Rollback>
+  [[nodiscard]] jobject wrap_allocated_result(
+      BuildResult&& build_result,
+      bool has_resource,
+      Rollback&& rollback) const {
+    try {
+      auto java_result = build_result();
+      if (java_result == nullptr && has_resource) {
+        try {
+          rollback();
+        } catch (...) {
+        }
+      }
+      return java_result;
+    } catch (...) {
+      if (has_resource) {
+        try {
+          rollback();
+        } catch (...) {
+        }
+      }
+      throw;
+    }
   }
 
   void release_pinned_after_jni_failure(
@@ -498,6 +577,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_retainPrimaryContext(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -517,6 +598,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_releasePrimaryContext(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -536,6 +619,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_synchronizeContext(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -556,6 +641,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_loadPtx(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -576,6 +663,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_unloadModule(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -600,6 +689,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_resolveFunction(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -620,6 +711,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_queryFunctionAttributes(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -640,6 +733,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_createStream(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -660,6 +755,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_destroyStream(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -680,6 +777,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_synchronizeStream(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -700,6 +799,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_createEvent(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -720,6 +821,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_destroyEvent(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -741,6 +844,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_recordEvent(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -761,6 +866,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_queryEvent(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -781,6 +888,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_synchronizeEvent(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -802,6 +911,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_waitForEvent(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -822,6 +933,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_allocatePinnedMemory(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -842,6 +955,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_freePinnedMemory(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -862,6 +977,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_beginStreamCapture(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -882,6 +999,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_endStreamCapture(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -902,6 +1021,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_instantiateGraph(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -923,6 +1044,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_launchGraph(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -943,6 +1066,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_destroyGraphExec(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -963,6 +1088,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_destroyGraph(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -983,6 +1110,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_allocateDeviceMemory(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -1003,6 +1132,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_freeDeviceMemory(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -1029,6 +1160,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_copyHostToDevice(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -1057,6 +1190,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_copyHostToDeviceAsync(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -1083,6 +1218,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_copyDeviceToHost(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -1111,6 +1248,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_copyDeviceToHostAsync(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }

@@ -94,6 +94,7 @@ target_include_directories(
 target_link_libraries(
   flight4s_cublaslt
   PUBLIC
+  flight4s_cuda_driver
   CUDA::cublasLt
   CUDA::cuda_driver
 )
@@ -101,6 +102,8 @@ set_target_properties(
   flight4s_cublaslt
   PROPERTIES
   POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
 )
 
 add_library(
@@ -131,6 +134,12 @@ target_link_libraries(
   flight4s_cublaslt
   CUDA::cuda_driver
 )
+set_target_properties(
+  flight4s_cuda
+  PROPERTIES
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+)
 
 if(MSVC)
   target_compile_options(
@@ -147,6 +156,12 @@ if(MSVC)
   )
   target_compile_options(
     flight4s_cuda_driver
+    PRIVATE
+    /W4
+    /permissive-
+  )
+  target_compile_options(
+    flight4s_cublaslt
     PRIVATE
     /W4
     /permissive-
@@ -174,6 +189,13 @@ else()
   )
   target_compile_options(
     flight4s_cuda_driver
+    PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+  )
+  target_compile_options(
+    flight4s_cublaslt
     PRIVATE
     -Wall
     -Wextra

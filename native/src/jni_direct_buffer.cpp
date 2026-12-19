@@ -14,7 +14,8 @@ DirectBufferView::DirectBufferView(
 DirectBufferView DirectBufferView::require_exact(
     JNIEnv* environment,
     jobject buffer,
-    const char* description) {
+    const char* description,
+    bool require_writable) {
   if (buffer == nullptr) {
     throw std::invalid_argument(
         std::string(description) + " must not be null");
@@ -37,25 +38,58 @@ DirectBufferView DirectBufferView::require_exact(
   }
   const jmethodID position_method =
       environment->GetMethodID(buffer_class, "position", "()I");
-  const jmethodID limit_method =
-      environment->GetMethodID(buffer_class, "limit", "()I");
-  const jmethodID capacity_method =
-      environment->GetMethodID(buffer_class, "capacity", "()I");
-  if (position_method == nullptr || limit_method == nullptr ||
-      capacity_method == nullptr) {
+  if (position_method == nullptr) {
     environment->DeleteLocalRef(buffer_class);
     return {nullptr, 0};
   }
+  const jmethodID limit_method =
+      environment->GetMethodID(buffer_class, "limit", "()I");
+  if (limit_method == nullptr) {
+    environment->DeleteLocalRef(buffer_class);
+    return {nullptr, 0};
+  }
+  const jmethodID capacity_method =
+      environment->GetMethodID(buffer_class, "capacity", "()I");
+  if (capacity_method == nullptr) {
+    environment->DeleteLocalRef(buffer_class);
+    return {nullptr, 0};
+  }
+  jmethodID read_only_method = nullptr;
+  if (require_writable) {
+    read_only_method =
+        environment->GetMethodID(buffer_class, "isReadOnly", "()Z");
+    if (read_only_method == nullptr) {
+      environment->DeleteLocalRef(buffer_class);
+      return {nullptr, 0};
+    }
+  }
+  environment->DeleteLocalRef(buffer_class);
 
   const jint position =
       environment->CallIntMethod(buffer, position_method);
-  const jint limit =
-      environment->CallIntMethod(buffer, limit_method);
-  const jint java_capacity =
-      environment->CallIntMethod(buffer, capacity_method);
-  environment->DeleteLocalRef(buffer_class);
   if (environment->ExceptionCheck() == JNI_TRUE) {
     return {nullptr, 0};
+  }
+  const jint limit =
+      environment->CallIntMethod(buffer, limit_method);
+  if (environment->ExceptionCheck() == JNI_TRUE) {
+    return {nullptr, 0};
+  }
+  const jint java_capacity =
+      environment->CallIntMethod(buffer, capacity_method);
+  if (environment->ExceptionCheck() == JNI_TRUE) {
+    return {nullptr, 0};
+  }
+  if (require_writable) {
+    const jboolean read_only =
+        environment->CallBooleanMethod(buffer, read_only_method);
+    if (environment->ExceptionCheck() == JNI_TRUE) {
+      return {nullptr, 0};
+    }
+    if (read_only == JNI_TRUE) {
+      throw std::invalid_argument(
+          std::string(description) + " must not be read-only");
+    }
   }
   if (position != 0 || limit != java_capacity ||
       static_cast<jlong>(java_capacity) != capacity) {
