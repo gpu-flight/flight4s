@@ -122,7 +122,19 @@ final class NvrtcArtifactStore private[cuda] (root: Path):
   def remove(key: NvrtcCompilationKey): Either[NvrtcArtifactStoreError, Unit] =
     val entry = entryPath(key)
     try
-      deleteRecursively(entry)
+      if Files.exists(entry) then
+        val parent = entry.getParent
+        val target =
+          if parent != null && Files.exists(parent) then
+            val trash = parent.resolve(s".removing.${key.toString}.${System.nanoTime()}")
+            try
+              Files.move(entry, trash, StandardCopyOption.ATOMIC_MOVE)
+              trash
+            catch
+              case _: java.nio.file.NoSuchFileException => return Right(())
+              case _: IOException => entry
+          else entry
+        deleteRecursively(target)
       Right(())
     catch
       case exception: IOException =>
@@ -252,7 +264,10 @@ final class NvrtcArtifactStore private[cuda] (root: Path):
       case exception: SecurityException =>
         Left(ioFailure("write artifact", entry, exception))
     finally
-      temporary.foreach(deleteRecursively)
+      temporary.foreach { path =>
+        try deleteRecursively(path)
+        catch case _: IOException | _: SecurityException => ()
+      }
 
   private def readFile(
       key: NvrtcCompilationKey,
@@ -391,6 +406,17 @@ final class NvrtcArtifactStore private[cuda] (root: Path):
           provenanceFields = provenance match
             case NvrtcSourceProvenance.DslGenerated(_) => Set("source.codegen.version")
             case NvrtcSourceProvenance.CallerProvidedRaw => Set.empty[String]
+          baseFieldCount = RequiredFields.size + provenanceFields.size
+          _ <-
+            if optionCount <= fields.size - baseFieldCount then Right(())
+            else
+              Left(
+                invalid(
+                  key,
+                  path,
+                  s"manifest options.count ($optionCount) exceeds present fields"
+                )
+              )
           expectedFields = RequiredFields ++ provenanceFields ++
             (0 until optionCount).map(index => s"option.$index").toSet
           _ <-
@@ -583,7 +609,10 @@ final class NvrtcArtifactStore private[cuda] (root: Path):
       path: Path,
       exception: Exception
   ): NvrtcArtifactStoreIoFailure =
-    NvrtcArtifactStoreIoFailure(operation, path, exception.getMessage)
+    val message = Option(exception.getMessage)
+      .filter(_.nonEmpty)
+      .getOrElse(exception.getClass.getSimpleName)
+    NvrtcArtifactStoreIoFailure(operation, path, message)
 
   private def deleteRecursively(path: Path): Unit =
     if Files.exists(path) then
@@ -594,20 +623,29 @@ final class NvrtcArtifactStore private[cuda] (root: Path):
               file: Path,
               attributes: BasicFileAttributes
           ): FileVisitResult =
-            Files.delete(file)
+            Files.deleteIfExists(file)
             FileVisitResult.CONTINUE
+
+          override def visitFileFailed(
+              file: Path,
+              exception: IOException
+          ): FileVisitResult =
+            exception match
+              case _: java.nio.file.NoSuchFileException => FileVisitResult.CONTINUE
+              case _ => throw exception
 
           override def postVisitDirectory(
               directory: Path,
               exception: IOException
           ): FileVisitResult =
-            if exception != null then throw exception
-            Files.delete(directory)
+            if exception != null && !exception.isInstanceOf[java.nio.file.NoSuchFileException] then
+              throw exception
+            Files.deleteIfExists(directory)
             FileVisitResult.CONTINUE
       )
 
 object NvrtcArtifactStore:
-  private val SchemaVersion = 2
+  private[cuda] val SchemaVersion = 2
   private val ManifestFileName = "manifest"
   private val CudaSourceFileName = "source.cu"
   private val PtxFileName = "artifact.ptx"

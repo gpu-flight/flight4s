@@ -6,10 +6,11 @@ import flight4s.runtime.cuda.internal.{CudaDriverBackend, InFlightLease, InFligh
   * distinct resource referenced during capture until close, which is what
   * keeps device addresses (including pooled blocks) stable across replays. */
 final class CudaGraph private[cuda] (
-    context: CudaContext,
+    val context: CudaContext,
     backend: CudaDriverBackend,
     graphHandle: Long,
     execHandle: Long,
+    capturedResources: Vector[CudaInFlightResource],
     heldLeases: Vector[InFlightLease[CudaDriverFailure]]
 ) extends CudaInFlightResource:
   private var execDestroyed = false
@@ -25,7 +26,11 @@ final class CudaGraph private[cuda] (
             case Left(failure) if firstFailure.isEmpty => firstFailure = Some(failure)
             case _ => ()
         }
-        firstFailure.toLeft(())
+        firstFailure match
+          case Some(failure) => Left(failure)
+          case None =>
+            context.unregister(contextResource)
+            Right(())
   }
 
   // Destruction is retryable: already-destroyed parts are skipped.
@@ -50,12 +55,19 @@ final class CudaGraph private[cuda] (
           else Left(CudaDriverFailure.fromStatus("CUDA graph destruction", status))
 
   def isOpen: Boolean =
-    context.synchronizedLifecycle(lifetime.isOpen && context.isOpen)
+    context.synchronizedLifecycle(
+      !execDestroyed && !graphDestroyed && lifetime.isOpen && context.isOpen
+    )
 
   def launch(stream: CudaStream): Either[CudaDriverFailure, Unit] =
+    require(stream != null, "CUDA stream must not be null")
+    require(
+      stream.context eq context,
+      "CUDA graph and stream must belong to the same context"
+    )
     context.synchronizedLifecycle {
       requireOpen()
-      val status = stream.submitTracked(Vector(this)) { streamHandle =>
+      val status = stream.submitGraphLaunch(this, capturedResources) { streamHandle =>
         backend.launchGraph(context.nativeHandle, execHandle, streamHandle)
       }
       if status.succeeded then Right(())
@@ -87,7 +99,10 @@ final class CudaGraph private[cuda] (
     requireOpen()
     lifetime.acquireRetained()
 
+  override private[cuda] def acquireWhileRetained(): InFlightLease[CudaDriverFailure] =
+    lifetime.acquireWhileRetained()
+
   private[cuda] def requireOpen(): Unit =
     context.requireOpen()
-    if !lifetime.isOpen then
+    if execDestroyed || graphDestroyed || !lifetime.isOpen then
       throw IllegalStateException("CUDA graph is closed")

@@ -276,7 +276,7 @@ private[flight4s] object NativeCudaDriver extends CudaDriverBackend:
     resource(
       CudaNativeBindings.loadPtx(
         contextHandle,
-        ptx.asInstanceOf[Array[Byte]]
+        IArray.genericWrapArray(ptx).toArray
       )
     )
 
@@ -672,4 +672,4 @@ private[flight4s] object NativeCudaDriver extends CudaDriverBackend:
     )
 
   private def decode(bytes: Array[Byte]): String =
-    String(bytes, StandardCharsets.UTF_8)
+    if bytes == null then "" else String(bytes, StandardCharsets.UTF_8)

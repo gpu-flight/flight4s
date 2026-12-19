@@ -49,4 +49,4 @@ private[flight4s] object NativeNvrtcCompiler:
     )
 
   private def decode(bytes: Array[Byte]): String =
-    String(bytes, StandardCharsets.UTF_8)
+    if bytes == null then "" else String(bytes, StandardCharsets.UTF_8)

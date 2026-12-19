@@ -132,6 +132,7 @@ enum CudaEventMode(private[cuda] val nativeFlags: Int):
 private[cuda] trait CudaInFlightResource:
   private[cuda] def acquireInFlight(): InFlightLease[CudaDriverFailure]
   private[cuda] def acquireRetained(): InFlightLease[CudaDriverFailure]
+  private[cuda] def acquireWhileRetained(): InFlightLease[CudaDriverFailure]
 
 private final case class PtxModuleKey private (hex: String)
 
@@ -269,20 +270,26 @@ final class CudaContext private (
       )
       val result = backend.allocatePinnedMemory(handle, sizeBytes)
       if result.status.succeeded then
-        require(
-          result.handle != 0L,
-          "successful CUDA pinned allocation returned a null address"
-        )
-        require(
-          result.storage != null && result.storage.isDirect,
-          "successful CUDA pinned allocation returned invalid storage"
-        )
-        require(
-          result.storage.position() == 0 &&
-            result.storage.limit() == sizeBytes.toInt &&
-            result.storage.capacity() == sizeBytes.toInt,
-          "successful CUDA pinned allocation returned an inexact view"
-        )
+        try
+          require(
+            result.handle != 0L,
+            "successful CUDA pinned allocation returned a null address"
+          )
+          require(
+            result.storage != null && result.storage.isDirect,
+            "successful CUDA pinned allocation returned invalid storage"
+          )
+          require(
+            result.storage.position() == 0 &&
+              result.storage.limit() == sizeBytes.toInt &&
+              result.storage.capacity() == sizeBytes.toInt,
+            "successful CUDA pinned allocation returned an inexact view"
+          )
+        catch
+          case error: Throwable =>
+            if result.handle != 0L then
+              backend.freePinnedMemory(handle, result.handle)
+            throw error
         val buffer = new CudaPinnedBuffer(
           context = this,
           valueType = valueType,
@@ -419,7 +426,15 @@ final class CudaContext private (
           completeTrackedWork() match
             case Left(failure) => throw CudaDriverException(failure)
             case Right(()) => ()
-        resources.reverse.foreach(_.close())
+        var firstCloseError: Throwable = null
+        resources.reverse.foreach { resource =>
+          try resource.close()
+          catch
+            case error: Throwable =>
+              if firstCloseError == null then firstCloseError = error
+              else firstCloseError.addSuppressed(error)
+        }
+        if firstCloseError != null then throw firstCloseError
         require(
           nativeModules.isEmpty,
           "CUDA module cache retained a native module after wrapper cleanup"
@@ -496,7 +511,14 @@ final class CudaContext private (
       if unique.exists(_ eq resource) then unique
       else unique :+ resource
     }
-    InFlightBatch(uniqueResources.map(_.acquireInFlight()))
+    val acquired = Vector.newBuilder[InFlightLease[CudaDriverFailure]]
+    try
+      uniqueResources.foreach(resource => acquired += resource.acquireInFlight())
+      InFlightBatch(acquired.result())
+    catch
+      case error: Throwable =>
+        acquired.result().foreach(_.release())
+        throw error
 
   private def releaseFailedSubmission(
       batch: InFlightBatch[CudaDriverFailure]
@@ -650,6 +672,9 @@ final class CudaStream private[cuda] (
   private var captureSet =
     Option.empty[Vector[(CudaInFlightResource, InFlightLease[CudaDriverFailure])]]
 
+  private[cuda] def isCapturing: Boolean =
+    context.synchronizedLifecycle(captureSet.isDefined)
+
   private[cuda] def submitTracked(
       resources: Vector[CudaInFlightResource]
   )(
@@ -667,16 +692,65 @@ final class CudaStream private[cuda] (
         case Some(captured) =>
           // Captured work never completes via synchronize: the graph will own
           // one lease per distinct resource until it closes.
-          val extended = uniqueResources.foldLeft(captured) { (set, resource) =>
-            if set.exists(_._1 eq resource) then set
-            else set :+ (resource, resource.acquireRetained())
-          }
-          captureSet = Some(extended)
+          val newlyAcquired =
+            Vector.newBuilder[(CudaInFlightResource, InFlightLease[CudaDriverFailure])]
+          try
+            uniqueResources.foreach { resource =>
+              if !captured.exists(_._1 eq resource) then
+                newlyAcquired += (resource -> resource.acquireRetained())
+            }
+          catch
+            case error: Throwable =>
+              newlyAcquired.result().foreach(_._2.release())
+              throw error
+          captureSet = Some(captured ++ newlyAcquired.result())
           submit(handle)
         case None =>
-          val batch = InFlightBatch(
-            uniqueResources.map(_.acquireInFlight())
-          )
+          val acquired = Vector.newBuilder[InFlightLease[CudaDriverFailure]]
+          val batch =
+            try
+              uniqueResources.foreach(resource => acquired += resource.acquireInFlight())
+              InFlightBatch(acquired.result())
+            catch
+              case error: Throwable =>
+                acquired.result().foreach(_.release())
+                throw error
+          try
+            val status = submit(handle)
+            if status.succeeded then tracker.add(batch)
+            else releaseFailedSubmission(batch)
+            status
+          catch
+            case NonFatal(error) =>
+              releaseFailedSubmission(batch)
+              throw error
+    }
+
+  private[cuda] def submitGraphLaunch(
+      graph: CudaGraph,
+      capturedResources: Vector[CudaInFlightResource]
+  )(
+      submit: Long => NativeCudaDriverStatus
+  ): NativeCudaDriverStatus =
+    context.synchronizedLifecycle {
+      requireOpen()
+      captureSet match
+        case Some(_) =>
+          submitTracked(Vector(graph))(submit)
+        case None =>
+          val acquired = Vector.newBuilder[InFlightLease[CudaDriverFailure]]
+          val batch =
+            try
+              acquired += graph.acquireInFlight()
+              capturedResources.foreach { resource =>
+                if !(resource eq graph) then
+                  acquired += resource.acquireWhileRetained()
+              }
+              InFlightBatch(acquired.result())
+            catch
+              case error: Throwable =>
+                acquired.result().foreach(_.release())
+                throw error
           try
             val status = submit(handle)
             if status.succeeded then tracker.add(batch)
@@ -703,16 +777,19 @@ final class CudaStream private[cuda] (
           try
             body
             None
-          catch case NonFatal(error) => Some(error)
+          catch case error: Throwable => Some(error)
         val captured = captureSet.getOrElse(Vector.empty)
         captureSet = None
         val end = backend.endStreamCapture(context.nativeHandle, handle)
-        def releaseCaptured(): Unit =
+        def releaseCaptured(): Either[CudaDriverFailure, Unit] =
+          var firstFailure = Option.empty[CudaDriverFailure]
           captured.foreach { (_, lease) =>
             lease.release() match
-              case Left(failure) => throw CudaDriverException(failure)
-              case Right(()) => ()
+              case Left(failure) if firstFailure.isEmpty =>
+                firstFailure = Some(failure)
+              case _ => ()
           }
+          firstFailure.toLeft(())
         def destroyCapturedGraph(): Either[CudaDriverFailure, Unit] =
           if end.status.succeeded && end.handle != 0L then
             val status = backend.destroyGraph(context.nativeHandle, end.handle)
@@ -721,27 +798,49 @@ final class CudaStream private[cuda] (
           else Right(())
         bodyError match
           case Some(error) =>
-            destroyCapturedGraph() match
-              case Left(failure) => throw CudaDriverException(failure)
-              case Right(()) => ()
-            releaseCaptured()
+            destroyCapturedGraph().left.foreach { failure =>
+              error.addSuppressed(CudaDriverException(failure))
+            }
+            releaseCaptured().left.foreach { failure =>
+              error.addSuppressed(CudaDriverException(failure))
+            }
             throw error
           case None =>
             if !end.status.succeeded then
               releaseCaptured()
               Left(CudaDriverFailure.fromStatus("CUDA stream capture end", end.status))
+            else if end.handle == 0L then
+              releaseCaptured()
+              throw IllegalStateException(
+                "successful CUDA stream capture end returned a null graph handle"
+              )
             else
               val instantiated = backend.instantiateGraph(context.nativeHandle, end.handle)
               if !instantiated.status.succeeded then
                 val destroyed = destroyCapturedGraph()
-                releaseCaptured()
+                val released = releaseCaptured()
                 destroyed match
                   case Left(failure) => Left(failure)
                   case Right(()) =>
-                    Left(CudaDriverFailure.fromStatus("CUDA graph instantiation", instantiated.status))
+                    released match
+                      case Left(failure) => Left(failure)
+                      case Right(()) =>
+                        Left(CudaDriverFailure.fromStatus("CUDA graph instantiation", instantiated.status))
+              else if instantiated.handle == 0L then
+                destroyCapturedGraph()
+                releaseCaptured()
+                throw IllegalStateException(
+                  "successful CUDA graph instantiation returned a null exec handle"
+                )
               else
-                val graph = new CudaGraph(context, backend, end.handle,
-                  instantiated.handle, captured.map(_._2))
+                val graph = new CudaGraph(
+                  context,
+                  backend,
+                  end.handle,
+                  instantiated.handle,
+                  captured.map(_._1),
+                  captured.map(_._2)
+                )
                 context.register(graph.contextResource)
                 Right(graph)
     }
@@ -799,9 +898,11 @@ final class CudaEvent private[cuda] (
         stream.nativeHandle
       )
       if status.succeeded then
-        recordedCompletion = Some(
-          stream -> stream.completionSnapshot()
-        )
+        // A captured event is a graph node, not a live stream timeline record;
+        // do not snapshot pre-capture live batches that have not completed.
+        recordedCompletion =
+          if stream.isCapturing then None
+          else Some(stream -> stream.completionSnapshot())
         Right(())
       else
         Left(
@@ -971,6 +1072,10 @@ final class CudaPinnedBuffer[T] private[cuda] (
       : InFlightLease[CudaDriverFailure] =
     requireOpen()
     lifetime.acquireRetained()
+
+  override private[cuda] def acquireWhileRetained()
+      : InFlightLease[CudaDriverFailure] =
+    lifetime.acquireWhileRetained()
 
   private[cuda] def transferView: ByteBuffer =
     transferView(0L, sizeBytes)
@@ -1325,7 +1430,7 @@ final class CudaDeviceBuffer[T] private[cuda] (
       DeviceAddress.fromRaw(handle)
     }
 
-  private def requireOpen(): Unit =
+  private[cuda] def requireOpen(): Unit =
     context.requireOpen()
     if !lifetime.isOpen then
       throw IllegalStateException("CUDA device buffer is closed")
@@ -1344,6 +1449,10 @@ final class CudaDeviceBuffer[T] private[cuda] (
       : InFlightLease[CudaDriverFailure] =
     requireOpen()
     lifetime.acquireRetained()
+
+  override private[cuda] def acquireWhileRetained()
+      : InFlightLease[CudaDriverFailure] =
+    lifetime.acquireWhileRetained()
 
   private def requireHostCodec(codec: CudaHostCodec[T]): Unit =
     require(
@@ -1564,6 +1673,10 @@ final class CudaModule private[cuda] (
       : InFlightLease[CudaDriverFailure] =
     requireOpen()
     lifetime.acquireRetained()
+
+  override private[cuda] def acquireWhileRetained()
+      : InFlightLease[CudaDriverFailure] =
+    lifetime.acquireWhileRetained()
 
   private[cuda] def submit(
       functionHandle: Long,

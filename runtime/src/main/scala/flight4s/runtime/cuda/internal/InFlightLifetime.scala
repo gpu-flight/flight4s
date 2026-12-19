@@ -29,6 +29,14 @@ private[flight4s] final class InFlightResourceState[E] private (
     retainCount += 1
     new InFlightLease(this, retained = true)
 
+  /** Marks an already-retained resource as actively in flight (e.g. graph replay),
+    * even if the caller already requested close while the retaining owner stays alive. */
+  def acquireWhileRetained(): InFlightLease[E] =
+    if released || retainCount <= 0 then
+      throw IllegalStateException("cannot launch work on an unretained or released CUDA resource")
+    leaseCount += 1
+    new InFlightLease(this, retained = false)
+
   def requestClose(): Either[E, Unit] =
     if released then Right(())
     else
