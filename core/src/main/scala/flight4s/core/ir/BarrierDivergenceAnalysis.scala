@@ -62,18 +62,19 @@ private[core] object BarrierDivergenceAnalysis:
         )
 
       case loop: ForLoop =>
+        val fixedScope = UniformityAnalysis.loopEntryScope(loop, scope)
         val loopMayDiverge =
           controlMayDiverge ||
-            isKnownDivergent(loop.from, scope) ||
-            isKnownDivergent(loop.until, scope)
+            isKnownDivergent(loop.from, fixedScope) ||
+            isKnownDivergent(loop.until, fixedScope)
         val warpLoopMayDiverge =
-          warpControlMayDiverge || isLaneVarying(loop.from, scope) || isLaneVarying(loop.until, scope)
+          warpControlMayDiverge || isLaneVarying(loop.from, fixedScope) || isLaneVarying(loop.until, fixedScope)
         blockWarnings(
           loop.body,
           s"$statementLocation.body",
           loopMayDiverge,
           warpLoopMayDiverge,
-          UniformityAnalysis.loopScope(loop, scope)
+          UniformityAnalysis.loopScope(loop, fixedScope)
         )
 
       case barrier: Barrier if controlMayDiverge =>

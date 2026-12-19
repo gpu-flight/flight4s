@@ -169,3 +169,46 @@ class BarrierDivergenceWarningSuite extends FunSuite:
       result.warnings.head.location,
       "kernels[0].body.statements[0].then.statements[0]"
     )
+
+  test("loop-carried branch, bound, and multi-iteration divergence warn"):
+    val carriedBranch = kernel("carriedBranch", params()) { _ =>
+      val flag = local("flag", literal(0))
+      gpuFor("i", literal(0), literal(2)) { _ =>
+        when(flag.read === literal(0)) { barrier() }
+        flag := threadIdx.x
+      }
+    }
+    assertEquals(
+      KernelValidator.validate(carriedBranch).warnings.map(_.code),
+      Vector(ValidationWarningCode.BarrierMayDiverge)
+    )
+
+    val carriedBound = kernel("carriedBound", params()) { _ =>
+      val limit = local("limit", literal(4))
+      gpuFor("i", literal(0), limit.read) { _ =>
+        barrier()
+        limit := threadIdx.x
+      }
+    }
+    assertEquals(
+      KernelValidator.validate(carriedBound).warnings.map(_.code),
+      Vector(ValidationWarningCode.BarrierMayDiverge)
+    )
+
+    val multiIter = kernel("multiIter", params()) { _ =>
+      val a = local("a", literal(0))
+      val b = local("b", literal(0))
+      gpuFor("i", literal(0), literal(2)) { _ =>
+        a := b.read
+        b := threadIdx.x
+      }
+      when(a.read === literal(0)) { barrier() }
+    }
+    assertEquals(
+      KernelValidator.validate(multiIter).warnings.map(_.code),
+      Vector(ValidationWarningCode.BarrierMayDiverge)
+    )
+
+  test("joining Varying with Unknown preserves known divergence"):
+    assertEquals(Uniformity.Unknown.join(Uniformity.Varying), Uniformity.Varying)
+    assertEquals(Uniformity.Varying.join(Uniformity.Unknown), Uniformity.Varying)

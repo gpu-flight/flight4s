@@ -8,8 +8,8 @@ private[core] enum Uniformity:
   case Unknown
 
   def join(other: Uniformity): Uniformity = (this, other) match
-    case (Uniformity.Unknown, _) | (_, Uniformity.Unknown) => Uniformity.Unknown
     case (Uniformity.Varying, _) | (_, Uniformity.Varying) => Uniformity.Varying
+    case (Uniformity.Unknown, _) | (_, Uniformity.Unknown) => Uniformity.Unknown
     case (Uniformity.WarpUniform, _) | (_, Uniformity.WarpUniform) =>
       Uniformity.WarpUniform
     case (Uniformity.BlockUniform, _) | (_, Uniformity.BlockUniform) =>
@@ -171,13 +171,7 @@ private[core] object UniformityAnalysis:
         scope.withVisibleLocalsFrom(scopeAfter(scoped.body, scope))
 
       case loop: ForLoop =>
-        val bodyScope = scopeAfter(loop.body, loopScope(loop, scope))
-        scope
-          .mergeVisible(bodyScope)
-          .withControlDependence(
-            modifiedLocalNames(loop.body),
-            loopUniformity(loop, scope)
-          )
+        loopEntryScope(loop, scope)
 
       case _: LocalArrayDeclaration[?] | _: AtomicAdd[?, ?] | _: AtomicStore[?, ?] | _: Barrier | _: WarpBarrier => scope
 
@@ -185,6 +179,19 @@ private[core] object UniformityAnalysis:
     block.statements.foldLeft(scope) { (current, statement) =>
       scopeAfter(statement, current)
     }
+
+  def loopEntryScope(loop: ForLoop, scope: UniformityScope): UniformityScope =
+    val modified = modifiedLocalNames(loop.body)
+    var current = scope
+    var converged = false
+    while !converged do
+      val bodyScope = scopeAfter(loop.body, loopScope(loop, current))
+      val next = current
+        .mergeVisible(bodyScope)
+        .withControlDependence(modified, loopUniformity(loop, current))
+      if next == current then converged = true
+      else current = next
+    current
 
   def loopScope(loop: ForLoop, scope: UniformityScope): UniformityScope =
     scope.withLoopIndex(loop.index.name, loopUniformity(loop, scope))

@@ -97,3 +97,45 @@ class ValidationSuite extends FunSuite:
     val codes = KernelValidator.validate(definition).errors.map(_.code)
 
     assert(codes.contains(ValidationCode.UnknownIntrinsic))
+
+  test("CUDA built-ins and double-underscore reserved identifiers are rejected"):
+    for bad <- Vector("threadIdx", "blockIdx", "blockDim", "gridDim", "warpSize", "__shared__", "__syncthreads") do
+      val definition = KernelIR(bad, params(value[Int](bad)), Block(Vector.empty))
+      val codes = KernelValidator.validate(definition).errors.map(_.code)
+      assert(codes.contains(ValidationCode.InvalidKernelName), bad)
+      assert(codes.contains(ValidationCode.InvalidParameterName), bad)
+
+  test("direct IR rejects invalid binary and comparison operand types"):
+    val badRemainder = KernelIR(
+      "badRem", params(output[Float]("out")),
+      Block(Vector(Store(BufferElement[Float, ReadWrite]("out", literal(0), F32),
+        Binary(BinaryOperator.Remainder, literal(1.0f), literal(2.0f), F32))))
+    )
+    assert(KernelValidator.validate(badRemainder).errors.exists(_.code == ValidationCode.ExpressionTypeMismatch))
+
+    val badBoolOrder = KernelIR(
+      "badBoolOrder", params(output[Boolean]("out")),
+      Block(Vector(Store(BufferElement[Boolean, ReadWrite]("out", literal(0), Bool),
+        Compare(ComparisonOperator.LessThan, literal(true), literal(false), Bool))))
+    )
+    assert(KernelValidator.validate(badBoolOrder).errors.exists(_.code == ValidationCode.ExpressionTypeMismatch))
+
+    val fp8 = Literal(Float8E4M3.fromBits(0.toByte), FP8E4M3)
+    val badFp8Add = KernelIR(
+      "badFp8Add", params(output[Float8E4M3]("out")),
+      Block(Vector(Store(BufferElement[Float8E4M3, ReadWrite]("out", literal(0), FP8E4M3),
+        Binary(BinaryOperator.Add, fp8, fp8, FP8E4M3))))
+    )
+    assert(KernelValidator.validate(badFp8Add).errors.exists(_.code == ValidationCode.ExpressionTypeMismatch))
+
+  test("module validation rejects incompatible explicit dynamic shared arrays across kernels"):
+    val k1 = kernel("first", params(output[Float]("out"))) { p =>
+      val s = dynamicSharedArray[Float]("sharedBuf")
+      p._1(threadIdx.x) := s(threadIdx.x).read
+    }
+    val k2 = kernel("second", params(output[Double]("out"))) { p =>
+      val s = dynamicSharedArray[Double]("sharedBuf")
+      p._1(threadIdx.x) := s(threadIdx.x).read
+    }
+    val validation = ModuleValidator.validate(module(kernels = Vector(k1, k2)))
+    assert(validation.errors.exists(_.code == ValidationCode.ModuleSymbolConflict))

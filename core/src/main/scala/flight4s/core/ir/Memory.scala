@@ -26,13 +26,13 @@ sealed trait MemoryLayout[Rank <: MemoryRank]:
   def rank: Int
 
   final def physicalElementCount: Long =
-    physicalDimensions.foldLeft(1L)(_ * _.toLong)
+    physicalDimensions.foldLeft(1L)((acc, dim) => Math.multiplyExact(acc, dim.toLong))
 
   final def rowMajorStrides: Vector[Long] =
     physicalDimensions.indices.map { index =>
       physicalDimensions
         .drop(index + 1)
-        .foldLeft(1L)(_ * _.toLong)
+        .foldLeft(1L)((acc, dim) => Math.multiplyExact(acc, dim.toLong))
     }.toVector
 
 object MemoryLayout:

@@ -488,6 +488,25 @@ class CudaCodegenSuite extends FunSuite:
     assert(originalDeclaration.initial.isInstanceOf[Binary[?]])
     assert(originalStore.value.isInstanceOf[Binary[?]])
 
+  test("multi-kernel modules emit distinct symbols for automatic dynamic shared arrays"):
+    val first = kernel("firstDyn", params(output[Float]("out"))) { p =>
+      val tile = dynamicSharedArray[Float]()
+      tile(threadIdx.x) := literal(1.0f)
+      p._1(threadIdx.x) := tile(threadIdx.x).read
+    }
+    val second = kernel("secondDyn", params(output[Double]("out"))) { p =>
+      val tile = dynamicSharedArray[Double]()
+      tile(threadIdx.x) := literal(2.0)
+      p._1(threadIdx.x) := tile(threadIdx.x).read
+    }
+    val generated = generatedModule(module(kernels = Vector(first, second)))
+    val externDecls = """extern __shared__ __align__\(\d+\) \w+ (\w+)\[\];""".r
+      .findAllMatchIn(generated.cudaSource)
+      .map(_.group(1))
+      .toVector
+    assertEquals(externDecls.size, 2)
+    assertEquals(externDecls.distinct.size, 2)
+
   test("code generation simplifies evaluation-preserving I32 identities"):
     val outputBuffer = output[Int]("output")
     val definition = kernel("simplifyIdentity", params(outputBuffer)) { bindings =>
