@@ -27,7 +27,7 @@ object MlpModel:
     MlpConfig.validate(config)
     val random = java.util.Random(config.seed)
     def xavier(count: Int, fanIn: Int, fanOut: Int): Array[Double] =
-      val limit = math.sqrt(6.0 / (fanIn + fanOut))
+      val limit = math.sqrt(6.0 / (fanIn.toDouble + fanOut.toDouble))
       Array.fill(count)((random.nextDouble() * 2.0 - 1.0) * limit)
     val w1 = xavier(config.inputSize * config.hiddenSize, config.inputSize, config.hiddenSize)
     val w2 = xavier(config.hiddenSize, config.hiddenSize, 1)

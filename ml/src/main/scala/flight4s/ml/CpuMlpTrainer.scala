@@ -7,6 +7,7 @@ object CpuInference:
     MlValidation.validateMatrix(x, "x")
     MlValidation.requireThat(x.columns == model.inputSize,
       s"x has ${x.columns} columns but the model expects ${model.inputSize}")
+    MlValidation.checkedSize(x.rows, model.hiddenSize, "hidden activations")
     MlpMath.forward(MlpMath.Parameters.fromModel(model), x).predictions
 
 /** Explicit CPU-backend trainer sharing the reference mathematics; also the oracle for CUDA tests. */
@@ -32,6 +33,7 @@ final class CpuMlpTrainer private (config: MlpConfig, optimizer: AdamConfig) ext
     MlValidation.requireThat(x.columns == config.inputSize,
       s"x has ${x.columns} columns but the model expects ${config.inputSize}")
     MlValidation.requireThat(y.length == x.rows, s"y length ${y.length} does not match ${x.rows} rows")
+    MlValidation.checkedSize(x.rows, config.hiddenSize, "hidden activations")
     MlValidation.requireFinite(y, "y")
     // Copies keep ownership inside the batch; later caller mutation cannot change training data.
     CpuBatch(DenseMatrix(x.rows, x.columns, x.values.clone()), y.clone())
@@ -56,6 +58,7 @@ final class CpuMlpTrainer private (config: MlpConfig, optimizer: AdamConfig) ext
     MlValidation.validateMatrix(x, "x")
     MlValidation.requireThat(x.columns == config.inputSize,
       s"x has ${x.columns} columns but the model expects ${config.inputSize}")
+    MlValidation.checkedSize(x.rows, config.hiddenSize, "hidden activations")
     MlpMath.forward(parameters, x).predictions
 
   def snapshotModel(): MlpModel =

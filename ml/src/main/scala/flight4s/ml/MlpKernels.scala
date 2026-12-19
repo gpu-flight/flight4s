@@ -19,7 +19,10 @@ private[ml] object MlpKernels:
   type SquaresArgs = (DeviceBuffer[Double], DeviceBuffer[Double], Int, Int)
 
   def parameterCount(inputSize: Int, hiddenSize: Int): Int =
-    inputSize * hiddenSize + 2 * hiddenSize + 1
+    val total = inputSize.toLong * hiddenSize.toLong + 2L * hiddenSize.toLong + 1L
+    MlValidation.requireThat(total <= Int.MaxValue,
+      s"parameter count for $inputSize x $hiddenSize exceeds the supported array size")
+    total.toInt
 
   def predictKernel: Kernel[PredictArgs] =
     kernel("flight4sMlPredict", params((input[Double]("parameters"), input[Double]("x"),

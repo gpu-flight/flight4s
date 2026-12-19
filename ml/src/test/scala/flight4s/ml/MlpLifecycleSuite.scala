@@ -29,6 +29,8 @@ class MlpLifecycleSuite extends FunSuite:
     assert(intercept[IllegalArgumentException](
       CpuMlpTrainer(MlpConfig(inputSize = Int.MaxValue, hiddenSize = 4))).getMessage.contains("exceeds"))
     assert(intercept[IllegalArgumentException](
+      CpuMlpTrainer(MlpConfig(inputSize = Int.MaxValue - 2, hiddenSize = 1))).getMessage.contains("exceeds"))
+    assert(intercept[IllegalArgumentException](
       CpuMlpTrainer(MlpConfig(inputSize = 3), AdamConfig(learningRate = 0.0))).getMessage.contains("learningRate"))
     assert(intercept[IllegalArgumentException](
       CpuMlpTrainer(MlpConfig(inputSize = 3), AdamConfig(beta1 = 1.0))).getMessage.contains("beta1"))
