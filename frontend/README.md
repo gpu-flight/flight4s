@@ -187,8 +187,8 @@ but are not a complete proof. The frontend does not initialize storage, insert
 barriers, prove bounds/capacity/race safety, or infer launch geometry from array size.
 Use an explicit `requiringBlock` contract when an algorithm requires a fixed shape.
 
-Deferred: `rowStride` padding overloads, local/constant arrays, fences,
-split arrival/wait and collective operations.
+Deferred: `rowStride` padding overloads, constant arrays, fences, and
+split arrival/wait. Local arrays and warp/block collectives are covered in their contracts below.
 Existing explicit-DSL APIs are unchanged. The quoted `sync.blockAfter { body }` helper below means body followed
 by one block barrier, not mutual exclusion.
 Other synchronization functions require their own participation, scope and ordering
@@ -256,7 +256,7 @@ for (int round = 0; round < rounds; ++round) {
 The explicit inner barrier finishes all reads before overwrite; the trailing
 phase barrier finishes all writes before the next round. Do not automatically
 reuse this contract for memory fences or split arrival/wait. Those remain
-separate frontend slices, as do dynamic/multidimensional shared arrays.
+separate frontend slices; dynamic and multidimensional shared arrays are covered in the shared-memory contract above.
 
 ### Warp Synchronization Contract
 
@@ -384,7 +384,7 @@ reuse the warp admission (compile-time constant masks, literal widths 1 through
 32; shuffles need no aligned-group rule, only a nonempty mask). Direct source
 lanes admit any admitted Int expression, and a literal source must be
 nonnegative; up/down deltas and xor lane masks are compile-time literals in
-0 to 31, because core deltas are UInt and quoted code admits no conversions.
+0 to 31, because core deltas are UInt and quoted code admits no UInt conversions.
 Values are Int, Float or Double; results are initializer-only.
 
 ```scala
@@ -419,7 +419,7 @@ and votes/ballots remain deferred.
 pre-add contents, not the sum) to a device local, initializer-only like every
 value-producing marker. Both lower to plain CUDA `atomicAdd`: device-scope,
 relaxed ordering. Scoped and order-aware operations (block scope, min/max,
-compare-exchange, explicit memory orders) are a separate upcoming slice.
+compare-exchange, explicit memory orders) are documented in the scoped atomic contract below.
 
 Targets are read-write buffer elements or rank-1 shared elements; elements are
 Int or Float (core `AtomicAddType` has no Double). The atomic view must be
@@ -561,7 +561,7 @@ if (i < count) target[i] = data[i] / total;
 
 This is a tree combine over shared memory, not an ordered fold; for
 floating-point values the two are not interchangeable. Multi-dimensional block
-shapes, votes and shuffles remain separate quoted slices.
+shapes and warp votes remain separate quoted slices; warp shuffles are documented above.
 
 ### Generic Tuple Signature Contract
 
@@ -772,8 +772,8 @@ spans are retained through existing local/ForLoop/Store/Load IR.
 Folds in buffer stores, assignments, arithmetic, conditional expressions, seeds,
 maps, predicates or fold steps remain rejected. Introducing statement-producing
 folds into lazy expression contexts needs a separate evaluation-order contract.
-Named product state, numeric conversions, helper/stored callbacks, general expression
-blocks, sums, parallel trees and collectives are deferred; no reassociation or new
+Case-class product state, helper/stored callbacks, general expression
+blocks, sums and parallel trees remain deferred; named tuples, numeric conversions and explicit collectives are covered in their respective contracts above, and no reassociation or new
 IR/backend/runtime behavior is implied.
 
 ### Nested Scalar Traversal Contract

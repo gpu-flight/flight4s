@@ -24,15 +24,30 @@ private[frontend] object ScalaKernelMacro:
       case Lambda(List(parameter), sourceBody) => (parameter.symbol, sourceBody)
       case other => report.errorAndAbort("ScalaKernel requires a literal kernel-body lambda", other.pos)
 
-    def primitive(tpe: TypeRepr): Boolean =
+    def exactPrimitive(tpe: TypeRepr): Boolean =
       Vector(TypeRepr.of[Int], TypeRepr.of[Float], TypeRepr.of[Double], TypeRepr.of[Boolean])
-        .exists(_ =:= tpe.widen.dealias)
+        .exists(_ =:= tpe.dealias)
+
+    def primitive(tpe: TypeRepr): Boolean =
+      exactPrimitive(tpe.widen)
+
+    def exactLowPrecision(tpe: TypeRepr): Boolean =
+      Vector(TypeRepr.of[Float16], TypeRepr.of[BFloat16]).exists(_ =:= tpe.dealias)
 
     def lowPrecision(tpe: TypeRepr): Boolean =
-      Vector(TypeRepr.of[Float16], TypeRepr.of[BFloat16]).exists(_ =:= tpe.widen.dealias)
+      exactLowPrecision(tpe.widen)
 
     // Storage only: 16-bit values stay outside primitive() so every value path keeps failing closed.
-    def storageElement(tpe: TypeRepr): Boolean = primitive(tpe) || lowPrecision(tpe)
+    def storageElement(tpe: TypeRepr): Boolean = exactPrimitive(tpe) || exactLowPrecision(tpe)
+
+    def isPureModuleChain(term: Term): Boolean = unwrapped(term) match
+      case _: This => true
+      case reference: Ident =>
+        reference.symbol.flags.is(Flags.Module) || reference.symbol.flags.is(Flags.Package)
+      case selection: Select =>
+        (selection.symbol.flags.is(Flags.Module) || selection.symbol.flags.is(Flags.Package)) &&
+          isPureModuleChain(selection.qualifier)
+      case _ => false
 
     val lowPrecisionFlow = "ScalaKernel Float16 and BFloat16 values must flow from an element read straight into " +
       "f16ToF32 or bf16ToF32, or from f32ToF16 or f32ToBF16 straight into an element write; 16-bit locals, copies, " +
@@ -48,15 +63,17 @@ private[frontend] object ScalaKernelMacro:
         case AppliedType(_, fields) => fields.exists(carriesLowPrecision)
         case _ => false))
 
-    def tupleElements(tpe: TypeRepr): List[TypeRepr] = tpe.dealias.asType match
-      case '[EmptyTuple] => Nil
-      case '[head *: tail] => TypeRepr.of[head] :: tupleElements(TypeRepr.of[tail])
-      case _ => report.errorAndAbort("ScalaKernel requires a concrete parameter tuple", body)
+    def tupleElements(tpe: TypeRepr, errorPos: Position = body.asTerm.pos,
+        errorMessage: String = "ScalaKernel requires a concrete parameter tuple"): List[TypeRepr] =
+      tpe.dealias.asType match
+        case '[EmptyTuple] => Nil
+        case '[head *: tail] => TypeRepr.of[head] :: tupleElements(TypeRepr.of[tail], errorPos, errorMessage)
+        case _ => report.errorAndAbort(errorMessage, errorPos)
 
     val parameterTypes = tupleElements(TypeRepr.of[Params])
     parameterTypes.foreach { tpe => tpe.asType match
-      case '[ScalarParam[t]] if primitive(TypeRepr.of[t]) => ()
-      case '[ScalarParam[t]] if lowPrecision(TypeRepr.of[t]) => report.errorAndAbort(lowPrecisionFlow, body)
+      case '[ScalarParam[t]] if exactPrimitive(TypeRepr.of[t]) => ()
+      case '[ScalarParam[t]] if exactLowPrecision(TypeRepr.of[t]) => report.errorAndAbort(lowPrecisionFlow, body)
       case '[BufferParam[t, mode]] if storageElement(TypeRepr.of[t]) &&
           (TypeRepr.of[mode] =:= TypeRepr.of[ReadOnly] || TypeRepr.of[mode] =:= TypeRepr.of[ReadWrite]) => ()
       case _ => report.errorAndAbort("ScalaKernel supports Int, Float, Double and Boolean scalar parameters and " +
@@ -306,20 +323,23 @@ private[frontend] object ScalaKernelMacro:
         case _ => report.errorAndAbort("a device buffer is not a scalar value", body)
 
     def elementTypes(tpe: TypeRepr, source: Term): List[TypeRepr] =
-      if primitive(tpe) then List(tpe)
+      val tupleMessage =
+        "ScalaKernel traversal callbacks require pure primitive results or flat nonempty primitive tuples of at most 22 fields"
+      if primitive(tpe) then List(tpe.widen.dealias)
       else if carriesLowPrecision(tpe) then report.errorAndAbort(lowPrecisionFlow, source.pos)
       else if tupleValueType(tpe) <:< TypeRepr.of[Tuple] then
-        val fields = tupleElements(tupleValueType(tpe))
+        val fields = tupleElements(tupleValueType(tpe), source.pos, tupleMessage)
         tpe.widen.dealias match
           case AppliedType(constructor, List(names, _)) if constructor.typeSymbol == namedTupleSymbol =>
-            val nameTypes = tupleElements(names)
+            val nameTypes = tupleElements(names, source.pos,
+              "ScalaKernel named tuple labels must be unique literal strings matching the field count")
             val labels = nameTypes.collect { case ConstantType(StringConstant(name)) => name }
             if labels.size != nameTypes.size || labels.size != fields.size || labels.distinct.size != labels.size then
               report.errorAndAbort("ScalaKernel named tuple labels must be unique literal strings matching the field count", source.pos)
           case _ => ()
-        if fields.nonEmpty && fields.size <= 22 && fields.forall(primitive) then fields
-        else report.errorAndAbort("ScalaKernel traversal callbacks require pure primitive results or flat nonempty primitive tuples of at most 22 fields", source.pos)
-      else report.errorAndAbort("ScalaKernel traversal callbacks require pure primitive results or flat nonempty primitive tuples of at most 22 fields", source.pos)
+        if fields.nonEmpty && fields.size <= 22 && fields.forall(primitive) then fields.map(_.widen.dealias)
+        else report.errorAndAbort(tupleMessage, source.pos)
+      else report.errorAndAbort(tupleMessage, source.pos)
 
     def placeholderElement(tpe: TypeRepr, source: Term)(using Quotes): ScopedBinding =
       val fields = elementTypes(tpe, source).map { field => field.asType match
@@ -354,8 +374,10 @@ private[frontend] object ScalaKernelMacro:
       val source = unwrapped(term)
       val types = elementTypes(tpe, source)
       val (translated, current) = callbackBody(source, env, bindings)
-      if primitive(tpe) then tpe.asType match
-        case '[t] => List(tpe -> expression[t](translated, current, bindings).asTerm)
+      if primitive(tpe) then
+        val widened = tpe.widen.dealias
+        widened.asType match
+          case '[t] => List(widened -> expression[t](translated, current, bindings).asTerm)
       else
         val existing = unwrapped(translated) match
           case reference: Ident => current.get(reference.symbol).collect { case tuple: TupleBinding => tuple }
@@ -374,7 +396,9 @@ private[frontend] object ScalaKernelMacro:
                 case _ => translated
               case _ => translated
             invocation(constructor) match
-              case Some((selection, List(arguments))) if tupleConstructors.contains(selection.symbol) && arguments.size == types.size =>
+              case Some((selection, List(arguments))) if
+                  tupleConstructors.contains(selection.symbol) && isPureModuleChain(selection.qualifier) &&
+                    arguments.size == types.size =>
                 types.zip(arguments).map { (field, argument) => field.asType match
                   case '[t] => field -> expression[t](argument, current, bindings).asTerm
                 }
@@ -453,7 +477,7 @@ private[frontend] object ScalaKernelMacro:
           case _ => invocation(source) match
             case Some((selection, _)) if traversalFoldMethods.contains(selection.symbol) =>
               report.errorAndAbort("ScalaKernel foldLeft must directly initialize a primitive val or var, or an immutable tuple val; embedded folds are not supported yet", source.pos)
-            case Some((selection, Nil)) if intrinsicSymbols.contains(selection.symbol) =>
+            case Some((selection, Nil)) if intrinsicSymbols.contains(selection.symbol) && isPureModuleChain(selection.qualifier) =>
               '{ Intrinsic(${Expr(intrinsicSymbols(selection.symbol))}, I32, $location) }.asExprOf[DeviceExpr[T]]
             case Some((selection, List(List(index)))) if readMethods.contains(selection.symbol) =>
               val array = binding(selection.qualifier, env, bindings).getOrElse(
@@ -589,7 +613,8 @@ private[frontend] object ScalaKernelMacro:
         env: Environment, bindings: Expr[Params])(using Quotes): Expr[DeviceExpr[T]] =
       val location = span(source.pos)
       val operandType = selection.qualifier.tpe.widen.dealias
-      if lowPrecision(operandType) then report.errorAndAbort(lowPrecisionFlow, source.pos)
+      if lowPrecision(operandType) || arguments.exists(arg => lowPrecision(arg.tpe)) then
+        report.errorAndAbort(lowPrecisionFlow, source.pos)
       val numeric = !(operandType =:= TypeRepr.of[Boolean])
       val arithmetic = Map("+" -> BinaryOperator.Add, "-" -> BinaryOperator.Subtract,
         "*" -> BinaryOperator.Multiply, "/" -> BinaryOperator.Divide, "%" -> BinaryOperator.Remainder,
@@ -683,6 +708,7 @@ private[frontend] object ScalaKernelMacro:
             '{ CudaDsl.convert.f64ToF32(${expression[Double](selection.qualifier, env, bindings)},
                 RoundingMode.NearestEven)(using ${position(source)}) }
         staged.asExprOf[DeviceExpr[T]]
+      else if strayLowPrecision(source) then report.errorAndAbort(lowPrecisionFlow, source.pos)
       else report.errorAndAbort("ScalaKernel does not support this primitive operation or conversion yet", source.pos)
 
     def traversal(term: Term, env: Environment, bindings: Expr[Params], builder: Expr[CudaDsl.BlockBuilder])(
@@ -692,7 +718,8 @@ private[frontend] object ScalaKernelMacro:
         case reference: Ident => env.get(reference.symbol) match
           case Some(TraversalBinding(plan)) => consume(plan)
           case _ => report.errorAndAbort("ScalaKernel traversal plans cannot capture host values", source.pos)
-        case Apply(function, List(from, until)) if deviceRangeMethods.contains(function.symbol) =>
+        case _ if markerArguments(source, deviceRangeMethods).exists(args => args.size == 1 && args.head.size == 2) =>
+          val List(from, until) = markerArguments(source, deviceRangeMethods).get.head
           val initial = expression[Int](from, env, bindings)
           val limit = expression[Int](until, env, bindings)
           // Plan construction captures bounds; terminal reuse does not recapture them.
@@ -888,7 +915,8 @@ private[frontend] object ScalaKernelMacro:
               '{ CudaDsl.atomicAdd[t, Global](BufferElement[t, ReadWrite]($handle.name, $offset, $handle.valueType, $location),
                   $value)(using $instance, $builder, ${position(source)}) }
             case _ => report.errorAndAbort("ScalaKernel atomics require a read-write buffer element target", access.pos)
-        case Some((access, List(List(index)))) if sharedReadMethods.contains(access.symbol) =>
+        case Some((access, List(List(index)))) if sharedReadMethods.contains(access.symbol) ||
+            dynamicReadMethods.contains(access.symbol) =>
           val array = binding(access.qualifier, env, bindings).getOrElse(
             report.errorAndAbort("ScalaKernel atomics require a read-write buffer element or rank-1 shared element target", access.pos))
           array.handle.tpe.widen.asType match
@@ -921,7 +949,8 @@ private[frontend] object ScalaKernelMacro:
               '{ CudaDsl.atomicFetchAdd[T, Global](BufferElement[T, ReadWrite]($handle.name, $offset, $handle.valueType, $location),
                   $value)(using $instance, $builder, ${position(source)}) }
             case _ => report.errorAndAbort("ScalaKernel atomics require a read-write buffer element target", access.pos)
-        case Some((access, List(List(index)))) if sharedReadMethods.contains(access.symbol) =>
+        case Some((access, List(List(index)))) if sharedReadMethods.contains(access.symbol) ||
+            dynamicReadMethods.contains(access.symbol) =>
           val array = binding(access.qualifier, env, bindings).getOrElse(
             report.errorAndAbort("ScalaKernel atomics require a read-write buffer element or rank-1 shared element target", access.pos))
           array.handle.tpe.widen.asType match
@@ -1009,7 +1038,8 @@ private[frontend] object ScalaKernelMacro:
                 '{ CudaDsl.atomic.block[t, Global](BufferElement[t, ReadWrite]($handle.name, $offset, $handle.valueType, $location))(using
                     $instance).store($value, $orderExpr)(using $builder, ${position(source)}) }
             case _ => report.errorAndAbort("ScalaKernel atomics require a read-write buffer element target", access.pos)
-        case Some((access, List(List(index)))) if sharedReadMethods.contains(access.symbol) =>
+        case Some((access, List(List(index)))) if sharedReadMethods.contains(access.symbol) ||
+            dynamicReadMethods.contains(access.symbol) =>
           if device then report.errorAndAbort(
             "ScalaKernel device-scope atomics require a global read-write buffer element target", access.pos)
           val array = binding(access.qualifier, env, bindings).getOrElse(
@@ -1085,7 +1115,8 @@ private[frontend] object ScalaKernelMacro:
               if device then staged[Global]('{ CudaDsl.atomic.device[T]($place)(using $instance) })
               else staged[Global]('{ CudaDsl.atomic.block[T, Global]($place)(using $instance) })
             case _ => report.errorAndAbort("ScalaKernel atomics require a read-write buffer element target", access.pos)
-        case Some((access, List(List(index)))) if sharedReadMethods.contains(access.symbol) =>
+        case Some((access, List(List(index)))) if sharedReadMethods.contains(access.symbol) ||
+            dynamicReadMethods.contains(access.symbol) =>
           if device then report.errorAndAbort(
             "ScalaKernel device-scope atomics require a global read-write buffer element target", access.pos)
           val array = binding(access.qualifier, env, bindings).getOrElse(
@@ -1272,12 +1303,16 @@ private[frontend] object ScalaKernelMacro:
             ${statements(block, env, bindings, 'nested, sharedRoot)} }
           '{ CudaDsl.scoped($nestedBody)(using $builder, ${position(source)}) }
         case assignment: Assign => assignment.lhs match
-          case reference: Ref if binding(reference, env, bindings).exists(_.mutable) =>
-            assignment.rhs.tpe.widen.asType match
-              case '[t] =>
-                val handle = binding(reference, env, bindings).get.handle.asExprOf[LocalVariable[t]]
-                val value = expression[t](assignment.rhs, env, bindings)
-                '{ CudaDsl.:=[t, Local]($handle)($value)(using $builder, ${position(source)}) }
+          case reference: Ref =>
+            binding(reference, env, bindings).filter(_.mutable) match
+              case Some(bound) =>
+                bound.handle.tpe.widen.asType match
+                  case '[LocalVariable[t]] =>
+                    val handle = bound.handle.asExprOf[LocalVariable[t]]
+                    val value = expression[t](assignment.rhs, env, bindings)
+                    '{ CudaDsl.:=[t, Local]($handle)($value)(using $builder, ${position(source)}) }
+                  case _ => report.errorAndAbort("ScalaKernel assignments must target a device local; host mutation is not supported", source.pos)
+              case None => report.errorAndAbort("ScalaKernel assignments must target a device local; host mutation is not supported", source.pos)
           case _ => report.errorAndAbort("ScalaKernel assignments must target a device local; host mutation is not supported", source.pos)
         case _ if markerArguments(source, barrierMethods).contains(List(Nil)) ||
             markerArguments(source, blockSyncMethods, syncReceiver).contains(List(Nil)) =>
@@ -1320,7 +1355,11 @@ private[frontend] object ScalaKernelMacro:
                 (from, until, guards :+ guard)
               case Some((bounds, List(List(end)))) if untilMethods.contains(bounds.symbol) =>
                 unwrapped(bounds.qualifier) match
-                  case Apply(wrapper, List(start)) if intWrapperMethods.contains(wrapper.symbol) => (start, end, Nil)
+                  case Apply(wrapper, List(start)) if intWrapperMethods.contains(wrapper.symbol) && (wrapper match
+                      case _: Ident => true
+                      case Select(qualifier, _) => isPureModuleChain(qualifier)
+                      case _ => false) =>
+                    (start, end, Nil)
                   case _ => report.errorAndAbort("ScalaKernel range loops require Scala Int start until end", bounds.pos)
               case _ => report.errorAndAbort(
                 "ScalaKernel range loops require direct start until end with unit stride; other range forms are not supported yet", term.pos)
@@ -1525,14 +1564,14 @@ private[frontend] object ScalaKernelMacro:
                     case other => report.errorAndAbort(
                       "ScalaKernel block reduction thread counts must be compile-time power-of-two Int constants from 1 through 1024", other.pos)
                   declaredType.asType match
-                    case '[ScalaKernel.DeviceBlockReduction[t]] if primitive(TypeRepr.of[t]) && !(TypeRepr.of[t] =:= TypeRepr.of[Boolean]) =>
+                    case '[ScalaKernel.DeviceBlockReduction[t]] if exactPrimitive(TypeRepr.of[t]) && !(TypeRepr.of[t] =:= TypeRepr.of[Boolean]) =>
                       '{
                         val handle = CudaDsl.block.reduction[t](flight4s.core.launch.Block.x(${Expr(threads)}))(using ${valueType[t]}, $root, ${position(value)})
                         ${next(tail, result, current.updated(value.symbol, Binding('handle.asTerm)))}
                       }
                     case _ => report.errorAndAbort("ScalaKernel block reductions support Int, Float and Double elements only", value.pos)
                 case _ => report.errorAndAbort("ScalaKernel block reductions require a direct blockReduction declaration or immutable alias", rhs.pos)
-          else if tupleAlias.isDefined && !mutable then
+          else if tupleAlias.isDefined && !mutable && (declaredType =:= rhs.tpe.widen.dealias) then
             next(tail, result, current.updated(value.symbol, tupleAlias.get))
           else if isTupleFold then
             if mutable then report.errorAndAbort("ScalaKernel tuple fold results must be immutable", value.pos)

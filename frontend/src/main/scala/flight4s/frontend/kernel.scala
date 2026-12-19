@@ -62,6 +62,8 @@ final class kernel extends MacroAnnotation:
           case Apply(function, _) => calledSymbol(function)
           case TypeApply(function, _) => calledSymbol(function)
           case Inlined(_, _, expansion) => calledSymbol(expansion)
+          case Typed(value, _) => calledSymbol(value)
+          case Block(Nil, value) => calledSymbol(value)
           case _ => term.symbol
 
         def libraryOperation(symbol: Symbol): Boolean =
@@ -98,6 +100,11 @@ final class kernel extends MacroAnnotation:
                   report.errorAndAbort("@kernel mutable assignments require a statement-producing DSL body; expression-only callbacks remain pure", tree.pos)
                 case _: If | _: Match | _: While | _: Try | _: Return =>
                   report.errorAndAbort("@kernel prototype requires explicit DSL control flow and assignment", tree.pos)
+                case cast @ TypeApply(Select(qualifier, "$asInstanceOf$"), List(tpt))
+                    if elementType(tpt.tpe).nonEmpty && (qualifier match
+                      case reference: Ref => !localSymbol(reference.symbol) && !libraryOperation(reference.symbol)
+                      case _ => false) =>
+                  report.errorAndAbort("@kernel prototype cannot capture external Expr values; declare them inside the kernel body", cast.pos)
                 case call: Apply if !libraryOperation(calledSymbol(call)) =>
                   report.errorAndAbort("@kernel prototype supports DSL operations only; host/helper calls are not translated", call.pos)
                 case reference: Ref if reference.symbol.flags.is(Flags.Mutable) && !variables.contains(reference.symbol) =>
@@ -209,7 +216,7 @@ final class kernel extends MacroAnnotation:
                 declaration
               case value: ValDef if deviceType(value).nonEmpty && !value.rhs.exists(explicitLet) =>
                 snapshot(value, builder, variables)
-              case value: ValDef if !value.tpt.tpe.typeSymbol.fullName.startsWith("flight4s.core.") &&
+              case value: ValDef if !value.tpt.tpe.widen.dealias.typeSymbol.fullName.startsWith("flight4s.core.") &&
                   !value.rhs.exists(hostLiteral) =>
                 report.errorAndAbort("@kernel prototype does not support this binding type; use explicit DSL bindings", value.pos)
               case assignment: Assign => deviceAssignment(assignment, builder, variables)
