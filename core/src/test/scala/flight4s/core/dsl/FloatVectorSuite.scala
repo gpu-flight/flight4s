@@ -143,3 +143,20 @@ class FloatVectorSuite extends FunSuite:
       )
       for definition <- kernels do assert(KernelValidator.validate(definition).errors.nonEmpty)
       assert(ModuleValidator.validate(module(constants = Vector(constantArray[Float4](name, 1)))).errors.nonEmpty)
+
+  test("chained Float4 maps beta-reduce without exponential AST blowup"):
+    val source = input[Float4]("source")
+    val out = output[Float4]("out")
+    val definition = kernel("chainedVectors", params(source, out)) { p =>
+      val v = let("v", p._1(threadIdx.x).read)
+      p._2(threadIdx.x) := v
+        .map(_ + literal(1f))
+        .map(_ * literal(2f))
+        .map(_ - literal(3f))
+        .map(_ * literal(4f))
+    }
+    val generated = CudaCodegen.generate(definition).toOption.get.cudaSource
+    // Without beta-reduction, 4 chained maps on Float4 produce 4^4 = 256 copies of (v).
+    assertEquals("float4\\{".r.findAllIn(generated).size, 1)
+    for field <- Vector("x", "y", "z", "w") do
+      assertEquals(s"\\(v\\)\\.$field".r.findAllIn(generated).size, 1)

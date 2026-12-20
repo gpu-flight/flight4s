@@ -179,6 +179,9 @@ final class NvrtcCompilationCache private[cuda] (
         case Right(Some(artifact)) => Some(CachedArtifact.from(artifact))
         case Right(None) => None
         case Left(_: NvrtcArtifactStoreIoFailure) => None
+        case Left(error: NvrtcArtifactStoreUnsupportedSchema)
+            if error.foundVersion > NvrtcArtifactStore.SchemaVersion =>
+          None
         case Left(_) =>
           store.remove(key)
           None
@@ -208,7 +211,7 @@ final class NvrtcCompilationCache private[cuda] (
               cause
             )
 
-private[cuda] object NvrtcCompilationCache:
+object NvrtcCompilationCache:
   def apply(maximumEntries: Int): NvrtcCompilationCache =
     NvrtcCompilationCache(maximumEntries, NativeNvrtcCompilerBackend)
 

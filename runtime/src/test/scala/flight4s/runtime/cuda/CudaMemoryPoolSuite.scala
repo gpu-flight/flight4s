@@ -169,3 +169,31 @@ class CudaMemoryPoolSuite extends FunSuite:
     assertEquals(deviceFrees(backend), 0)
     context.close()
     assertEquals(deviceFrees(backend), 1)
+
+  test("context close drains stream before freeing pooled in-flight buffers without double-free"):
+    val backend = RecordingBackend()
+    val context = openedContext(backend)
+    val stream = context.createStream().toOption.get
+    val pool = context.createPool(MemoryPoolConfig()).toOption.get
+    val pinned = pool.allocatePinned[Int](4).toOption.get
+    val device = pool.allocate[Int](4).toOption.get
+    pinned.copyFrom(Array(1, 2, 3, 4))
+    assertEquals(device.copyFromAsync(pinned, stream), Right(()))
+    // Request deferred close on one buffer before context close; leave the other open.
+    device.close()
+    assertEquals(deviceFrees(backend), 0)
+    assertEquals(pinnedFrees(backend), 0)
+
+    context.close()
+
+    val syncIdx = backend.events.indexWhere(_.startsWith("synchronizeStream:"))
+    val freeDeviceIdx = backend.events.indexWhere(_.startsWith("free:"))
+    val freePinnedIdx = backend.events.indexWhere(_.startsWith("freePinned:"))
+    assert(syncIdx >= 0, backend.events.mkString("\n"))
+    assert(freeDeviceIdx > syncIdx, backend.events.mkString("\n"))
+    assert(freePinnedIdx > syncIdx, backend.events.mkString("\n"))
+    assertEquals(deviceFrees(backend), 1)
+    assertEquals(pinnedFrees(backend), 1)
+    // Calling close() on pooled buffers after context close must remain idempotent.
+    device.close()
+    pinned.close()

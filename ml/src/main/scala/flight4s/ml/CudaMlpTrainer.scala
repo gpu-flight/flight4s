@@ -46,6 +46,7 @@ final class CudaMlpTrainer private (
     def close(): Unit =
       if !batchClosed then
         batchClosed = true
+        batches = batches.filterNot(_ eq this)
         xBuffer.close()
         yBuffer.close()
         hiddenBuffer.close()

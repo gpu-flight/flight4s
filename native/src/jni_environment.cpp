@@ -23,6 +23,9 @@ void JniEnvironment::throw_runtime_exception(
 void JniEnvironment::throw_java(
     const char* class_name,
     const std::string& message) const {
+  if (environment_->ExceptionCheck() == JNI_TRUE) {
+    return;
+  }
   jclass exception_class = environment_->FindClass(class_name);
   if (exception_class != nullptr) {
     environment_->ThrowNew(exception_class, message.c_str());

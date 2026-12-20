@@ -88,15 +88,20 @@ object CudaCodegen:
       val generatedKernels = ArrayBuffer.empty[(KernelIR[?], Int)]
       val kernels = module.kernels.iterator
       var error: Option[CodegenError] = None
+      val moduleStaticSymbols =
+        module.constants.map(_.name).toSet ++ module.kernels.map(_.name).toSet
+      val usedDynamicSharedSymbols = scala.collection.mutable.Set.empty[String]
 
       while kernels.hasNext && error.isEmpty do
         val kernel = kernels.next()
-        KernelEmitter(
+        val emitter = KernelEmitter(
           kernel,
           writer,
-          module.constants.map(_.name).toSet
-        ).emit() match
+          moduleStaticSymbols ++ usedDynamicSharedSymbols
+        )
+        emitter.emit() match
           case Right(declarationLine) =>
+            usedDynamicSharedSymbols ++= emitter.emittedDynamicSharedNames
             generatedKernels += ((kernel, declarationLine))
             if kernels.hasNext then writer.line()
           case Left(codegenError) =>
@@ -180,16 +185,27 @@ object CudaCodegen:
       writer: SourceWriter,
       moduleSymbols: Set[String]
   ):
-    private val identifiers = collectIdentifiers(kernel)
+    private val orderedIdentifiers = collectIdentifiersOrdered(kernel).distinct
+    private val identifiers = orderedIdentifiers.toSet
     private val freshNames = FreshNames(identifiers ++ moduleSymbols)
 
     // Ownership stamps protect IR bindings across kernels, but must not affect source or cache keys.
-    private val automaticNames = identifiers.iterator
-      .filter(AutomaticBindingName.isGenerated).toVector
-      .sortBy(AutomaticBindingName.emissionOrder)
-      .map(name => name -> freshNames.binding(AutomaticBindingName.label(name))).toMap
+    // Encounter index breaks ties deterministically if fragments from distinct scopes share an ordinal.
+    private val automaticNames = orderedIdentifiers.zipWithIndex
+      .filter((name, _) => AutomaticBindingName.isGenerated(name))
+      .sortBy { (name, encounterIndex) =>
+        val (ordinal, label) = AutomaticBindingName.emissionOrder(name)
+        (ordinal, label, encounterIndex)
+      }
+      .map((name, _) => name -> freshNames.binding(AutomaticBindingName.label(name)))
+      .toMap
 
     private def bindingName(name: String): String = automaticNames.getOrElse(name, name)
+
+    def emittedDynamicSharedNames: Vector[String] =
+      kernel.sharedMemory.collect {
+        case SharedArray(name, _, DynamicSharedMemory, _) => bindingName(name)
+      }
 
     def emit(): Either[CodegenError, Int] =
       if usesScopedAtomics(kernel.body) then
@@ -824,97 +840,96 @@ object CudaCodegen:
       case local: LocalArrayElement[?] =>
         collectTypes(local.index))
 
-  private def collectIdentifiers(kernel: KernelIR[?]): Set[String] =
-    kernel.params.map(_.name).toSet ++
+  private def collectIdentifiersOrdered(kernel: KernelIR[?]): Vector[String] =
+    (Vector(kernel.name) ++
+      kernel.params.map(_.name) ++
       kernel.sharedMemory.map(_.name) ++
-      collectIdentifiers(kernel.body)
+      collectIdentifiersOrdered(kernel.body))
 
-  private def collectIdentifiers(block: Block): Set[String] =
+  private def collectIdentifiersOrdered(block: Block): Vector[String] =
     block.statements.flatMap {
       case declaration: LocalDeclaration[?] =>
-        collectIdentifiers(declaration.initial) + declaration.local.name
+        declaration.local.name +: collectIdentifiersOrdered(declaration.initial)
       case declaration: LocalArrayDeclaration[?] =>
-        Set(declaration.array.name)
+        Vector(declaration.array.name)
       case vote: WarpVote[?] =>
-        collectIdentifiers(vote.mask) ++ collectIdentifiers(vote.predicate) + vote.local.name
+        vote.local.name +: (collectIdentifiersOrdered(vote.mask) ++ collectIdentifiersOrdered(vote.predicate))
       case shuffle: WarpShuffle[?, ?] =>
-        collectIdentifiers(shuffle.mask) ++ collectIdentifiers(shuffle.value) ++ collectIdentifiers(shuffle.selector) + shuffle.local.name
+        shuffle.local.name +: (collectIdentifiersOrdered(shuffle.mask) ++ collectIdentifiersOrdered(shuffle.value) ++ collectIdentifiersOrdered(shuffle.selector))
       case store: Store[?, ?] =>
-        collectIdentifiers(store.to) ++ collectIdentifiers(store.value)
+        collectIdentifiersOrdered(store.to) ++ collectIdentifiersOrdered(store.value)
       case atomic: AtomicAdd[?, ?] =>
-        collectIdentifiers(atomic.target) ++ collectIdentifiers(atomic.value)
+        collectIdentifiersOrdered(atomic.target) ++ collectIdentifiersOrdered(atomic.value)
       case atomic: AtomicFetchAdd[?, ?] =>
-        collectIdentifiers(atomic.target) ++ collectIdentifiers(atomic.value) + atomic.local.name
+        atomic.local.name +: (collectIdentifiersOrdered(atomic.target) ++ collectIdentifiersOrdered(atomic.value))
       case atomic: AtomicResult[?, ?] =>
-        collectIdentifiers(atomic.target) ++ atomic.operands.flatMap(collectIdentifiers) + atomic.local.name
-      case atomic: AtomicStore[?, ?] => collectIdentifiers(atomic.target) ++ collectIdentifiers(atomic.value)
+        atomic.local.name +: (collectIdentifiersOrdered(atomic.target) ++ atomic.operands.flatMap(collectIdentifiersOrdered))
+      case atomic: AtomicStore[?, ?] => collectIdentifiersOrdered(atomic.target) ++ collectIdentifiersOrdered(atomic.value)
       case accumulation: Accumulate[?] =>
-        collectIdentifiers(accumulation.value) + accumulation.target.name
+        accumulation.target.name +: collectIdentifiersOrdered(accumulation.value)
       case branch: IfThen =>
-        collectIdentifiers(branch.condition) ++
-          collectIdentifiers(branch.thenBlock) ++
-          branch.elseBlock.toSet.flatMap(collectIdentifiers)
+        collectIdentifiersOrdered(branch.condition) ++
+          collectIdentifiersOrdered(branch.thenBlock) ++
+          branch.elseBlock.toVector.flatMap(collectIdentifiersOrdered)
       case scoped: ScopedBlock =>
-        collectIdentifiers(scoped.body)
+        collectIdentifiersOrdered(scoped.body)
       case loop: ForLoop =>
-        collectIdentifiers(loop.from) ++
-          collectIdentifiers(loop.until) ++
-          collectIdentifiers(loop.body) +
-          loop.index.name
+        loop.index.name +: (collectIdentifiersOrdered(loop.from) ++
+          collectIdentifiersOrdered(loop.until) ++
+          collectIdentifiersOrdered(loop.body))
       case _: Barrier =>
-        Set.empty[String]
-      case barrier: WarpBarrier => collectIdentifiers(barrier.mask)
-    }.toSet
+        Vector.empty[String]
+      case barrier: WarpBarrier => collectIdentifiersOrdered(barrier.mask)
+    }
 
-  private def collectIdentifiers(expression: Expr[?]): Set[String] =
+  private def collectIdentifiersOrdered(expression: Expr[?]): Vector[String] =
     expression match
       case _: Literal[?] | _: Intrinsic[?] =>
-        Set.empty
+        Vector.empty
       case scalar: ScalarParam[?] =>
-        Set(scalar.name)
+        Vector(scalar.name)
       case binary: Binary[?] =>
-        collectIdentifiers(binary.left) ++ collectIdentifiers(binary.right)
-      case shift: UnsignedShift => collectIdentifiers(shift.value) ++ collectIdentifiers(shift.distance)
-      case shift: SignedShift => collectIdentifiers(shift.value) ++ collectIdentifiers(shift.distance)
-      case count: PopulationCount[?] => collectIdentifiers(count.value)
-      case vector: FloatVectorConstruct[?] => vector.components.flatMap(collectIdentifiers).toSet
-      case component: FloatVectorComponent[?] => collectIdentifiers(component.value)
+        collectIdentifiersOrdered(binary.left) ++ collectIdentifiersOrdered(binary.right)
+      case shift: UnsignedShift => collectIdentifiersOrdered(shift.value) ++ collectIdentifiersOrdered(shift.distance)
+      case shift: SignedShift => collectIdentifiersOrdered(shift.value) ++ collectIdentifiersOrdered(shift.distance)
+      case count: PopulationCount[?] => collectIdentifiersOrdered(count.value)
+      case vector: FloatVectorConstruct[?] => vector.components.flatMap(collectIdentifiersOrdered)
+      case component: FloatVectorComponent[?] => collectIdentifiersOrdered(component.value)
       case comparison: Compare[?] =>
-        collectIdentifiers(comparison.left) ++
-          collectIdentifiers(comparison.right)
+        collectIdentifiersOrdered(comparison.left) ++
+          collectIdentifiersOrdered(comparison.right)
       case conditional: Conditional[?] =>
-        collectIdentifiers(conditional.condition) ++
-          collectIdentifiers(conditional.whenTrue) ++ collectIdentifiers(conditional.whenFalse)
-      case math: UnaryMath[?] => collectIdentifiers(math.value)
+        collectIdentifiersOrdered(conditional.condition) ++
+          collectIdentifiersOrdered(conditional.whenTrue) ++ collectIdentifiersOrdered(conditional.whenFalse)
+      case math: UnaryMath[?] => collectIdentifiersOrdered(math.value)
       case conversion: Convert[?, ?] =>
-        collectIdentifiers(conversion.value)
+        collectIdentifiersOrdered(conversion.value)
       case accumulation: ToAccumulator[?, ?] =>
-        collectIdentifiers(accumulation.value)
+        collectIdentifiersOrdered(accumulation.value)
       case index: ReductionIndex =>
-        Set(index.name)
+        Vector(index.name)
       case index: LoopIndex =>
-        Set(index.name)
+        Vector(index.name)
       case reduction: ReduceSum[?, ?] =>
-        collectIdentifiers(reduction.from) ++
-          collectIdentifiers(reduction.until) ++
-          collectIdentifiers(reduction.initial) ++
-          collectIdentifiers(reduction.value) +
-          reduction.index.name
+        reduction.index.name +: (collectIdentifiersOrdered(reduction.from) ++
+          collectIdentifiersOrdered(reduction.until) ++
+          collectIdentifiersOrdered(reduction.initial) ++
+          collectIdentifiersOrdered(reduction.value))
       case load: Load[?, ?, ?] =>
-        collectIdentifiers(load.from)
+        collectIdentifiersOrdered(load.from)
 
-  private def collectIdentifiers(place: Place[?, ?, ?]): Set[String] =
+  private def collectIdentifiersOrdered(place: Place[?, ?, ?]): Vector[String] =
     place match
       case buffer: BufferElement[?, ?] =>
-        collectIdentifiers(buffer.index) + buffer.bufferName
+        buffer.bufferName +: collectIdentifiersOrdered(buffer.index)
       case constant: ConstantElement[?] =>
-        collectIdentifiers(constant.index) + constant.arrayName
+        constant.arrayName +: collectIdentifiersOrdered(constant.index)
       case shared: SharedElement[?] =>
-        shared.indices.flatMap(collectIdentifiers).toSet + shared.arrayName
+        shared.arrayName +: shared.indices.flatMap(collectIdentifiersOrdered)
       case local: LocalVariable[?] =>
-        Set(local.name)
+        Vector(local.name)
       case local: LocalArrayElement[?] =>
-        collectIdentifiers(local.index) + local.arrayName
+        local.arrayName +: collectIdentifiersOrdered(local.index)
 
   private def usesScopedAtomics(block: Block): Boolean = block.statements.exists {
     case _: AtomicResult[?, ?] | _: AtomicStore[?, ?] => true

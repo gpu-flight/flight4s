@@ -801,6 +801,16 @@ object KernelValidator:
               if binary.valueType != I32 && binary.valueType != U32 =>
             Vector(ValidationError(ValidationCode.UnsupportedBitwiseType,
               "bitwise operands must have CUDA int or unsigned int type", location, binary.span))
+          case BinaryOperator.Remainder
+              if binary.valueType != I32 && binary.valueType != U32 =>
+            Vector(ValidationError(ValidationCode.ExpressionTypeMismatch,
+              s"remainder operator '%' is not supported for CUDA type ${binary.valueType.cudaName}",
+              location, binary.span))
+          case BinaryOperator.Add | BinaryOperator.Subtract | BinaryOperator.Multiply | BinaryOperator.Divide
+              if binary.valueType == Bool || binary.valueType == FP8E4M3 || binary.valueType == FP8E5M2 =>
+            Vector(ValidationError(ValidationCode.ExpressionTypeMismatch,
+              s"arithmetic operator '${binary.operator.cudaToken}' is not supported for CUDA type ${binary.valueType.cudaName}",
+              location, binary.span))
           case _ => Vector.empty
         validateExpression(binary.left, parameters, s"$location.left", scope) ++
           validateExpression(binary.right, parameters, s"$location.right", scope) ++
@@ -865,6 +875,16 @@ object KernelValidator:
           if comparison.operandType.isInstanceOf[FloatVectorType[?]] then
             Vector(ValidationError(ValidationCode.UnsupportedVectorOperation,
               "CUDA vector comparisons must be expressed component-wise", location, comparison.span))
+          else if comparison.operandType == FP8E4M3 || comparison.operandType == FP8E5M2 then
+            Vector(ValidationError(ValidationCode.ExpressionTypeMismatch,
+              s"comparison operator '${comparison.operator.cudaToken}' is not supported for CUDA type ${comparison.operandType.cudaName}",
+              location, comparison.span))
+          else if comparison.operandType == Bool &&
+              comparison.operator != ComparisonOperator.Equal &&
+              comparison.operator != ComparisonOperator.NotEqual then
+            Vector(ValidationError(ValidationCode.ExpressionTypeMismatch,
+              s"ordered comparison '${comparison.operator.cudaToken}' is not supported for CUDA bool",
+              location, comparison.span))
           else Vector.empty
         operatorErrors ++ validateExpression(
           comparison.left,

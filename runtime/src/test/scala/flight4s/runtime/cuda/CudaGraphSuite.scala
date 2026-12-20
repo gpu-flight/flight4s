@@ -88,13 +88,15 @@ class CudaGraphSuite extends FunSuite:
       assertEquals(count(backend, "free:"), 1)
 
       backend.instantiateGraphStatus = failedStatus
-      assert(stream.capture { assertEquals(gemm(a, b, a), Right(())) }.isLeft)
+      val c2 = context.allocate[Float](4).toOption.get
+      assert(stream.capture { assertEquals(gemm(a, b, c2), Right(())) }.isLeft)
       assertEquals(count(backend, "destroyGraph:"), 1)
       backend.instantiateGraphStatus = RecordingBackend.successStatus
       b.close()
       assertEquals(count(backend, "free:"), 2)
 
-      val graph = stream.capture { assertEquals(gemm(a, a, a), Right(())) }.toOption.get
+      val b2 = context.allocate[Float](4).toOption.get
+      val graph = stream.capture { assertEquals(gemm(a, b2, c2), Right(())) }.toOption.get
       backend.launchGraphStatus = failedStatus
       assert(graph.launch(stream).isLeft)
       backend.launchGraphStatus = RecordingBackend.successStatus
@@ -104,6 +106,8 @@ class CudaGraphSuite extends FunSuite:
       assertEquals(graph.close(), Right(()))
       a.close()
       assertEquals(count(backend, "free:"), 3)
+      b2.close()
+      c2.close()
     finally context.close()
 
   test("pooled buffers in a capture stay out of the free list until graph close"):
@@ -144,8 +148,10 @@ class CudaGraphSuite extends FunSuite:
       assertEquals(count(backend, "destroyGraph:"), 1)
       c.close()
       assertEquals(count(backend, "free:"), 1)
-      val graph = stream.capture { assertEquals(gemm(a, b, a), Right(())) }.toOption.get
+      val c2 = context.allocate[Float](4).toOption.get
+      val graph = stream.capture { assertEquals(gemm(a, b, c2), Right(())) }.toOption.get
       assertEquals(graph.close(), Right(()))
+      c2.close()
     finally context.close()
 
   test("closing the context destroys a live graph"):
@@ -158,3 +164,31 @@ class CudaGraphSuite extends FunSuite:
     context.close()
     assertEquals(count(backend, "destroyGraphExec:"), 1)
     assertEquals(count(backend, "destroyGraph:"), 1)
+
+  test("graph replay marks captured buffers in-flight and partial destroy never resurrects graph"):
+    val backend = RecordingBackend()
+    val fixture = Fixture(backend)
+    import fixture.*
+    val otherContext = openedContext(backend)
+    try
+      val (a, b, c) = buffers()
+      val graph = stream.capture { assertEquals(gemm(a, b, c), Right(())) }.toOption.get
+      // Cross-context stream launch is rejected.
+      val otherStream = otherContext.createStream().toOption.get
+      intercept[IllegalArgumentException](graph.launch(otherStream))
+      // While launched, captured buffers must be in flight and reject host copies.
+      assertEquals(graph.launch(stream), Right(()))
+      intercept[IllegalStateException](a.copyFrom(Array.fill(4)(2.0f)))
+      assertEquals(stream.synchronize(), Right(()))
+      // Once synchronized, input refresh is legal again.
+      assertEquals(a.copyFrom(Array.fill(4)(2.0f)), Right(()))
+      // Partial destroy (exec succeeds, graph fails) must keep graph closed and unlaunchable.
+      backend.destroyGraphStatus = failedStatus
+      assert(graph.close().isLeft)
+      assert(!graph.isOpen)
+      intercept[IllegalStateException](graph.launch(stream))
+      backend.destroyGraphStatus = RecordingBackend.successStatus
+      assertEquals(graph.close(), Right(()))
+    finally
+      otherContext.close()
+      context.close()

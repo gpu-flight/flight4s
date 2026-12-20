@@ -272,3 +272,62 @@ class ScalaKernelLowPrecisionCompilerSuite extends FunSuite:
     intercept[IllegalStateException](ScalaKernel.f32ToF16(1.0f))
     intercept[IllegalStateException](ScalaKernel.bf16ToF32(BFloat16.fromFloat(1.0f)))
     intercept[IllegalStateException](ScalaKernel.f32ToBF16(1.0f))
+
+  test("16-bit conversions work with write ascriptions, type aliases, loops, traversals, and collectives"):
+    accepted("""
+      val scratch = blockReduction[Float](64)
+      val i = blockIdx.x * blockDim.x + threadIdx.x
+      val values = deviceRange(0, p._6).map(k => f16ToF32(p._1(k)) + bf16ToF32(p._2(k)))
+      val folded = values.foldLeft(0.0f)((acc, x) => acc + x)
+      val reduced = scratch.sum(folded)
+      for k <- 0 until p._6 do
+        p._3(k) = (f32ToF16(reduced): Half)
+        p._4(k) = (f32ToBF16(reduced): BF)
+    """, schema = "type Half = Float16; type BF = BFloat16",
+      parameters = "input[Half](\"w\"), input[BF](\"v\"), output[Half](\"out16\"), output[BF](\"outB\"), output[Float](\"outF\"), value[Int](\"count\")") { kernel =>
+      val source = cuda(kernel)
+      contains(source, "__half2float(", "__bfloat162float(", "__float2half_rn(", "__float2bfloat16_rn(")
+    }
+
+  test("symmetric Any operations and named-tuple 16-bit fields reject with the flow diagnostic"):
+    rejected("p._5(0) = if 1.0f.equals(p._1(0)) then 1.0f else 0.0f", flow)
+    rejected("p._5(0) = if (1.0f: Any) == p._1(0) then 1.0f else 0.0f", flow)
+    rejected("val m = deviceRange(0, p._6).map(i => (idx = i, v = p._1(i))); p._5(0) = 1.0f", flow)
+    rejected("val s = deviceRange(0, p._6).foldLeft((0.0f, p._1(0)))((st, _) => st); p._5(0) = 1.0f", flow)
+
+  test("macro hardening: dynamic shared atomics, effectful receivers, Nothing assignment, singleton types, and tuple aliases"):
+    // Atomics on dynamic shared arrays are supported.
+    accepted("""
+      val dyn = dynamicSharedArray[Int]()
+      val lane = threadIdx.x
+      dyn(lane) = 0
+      barrier()
+      atomic(dyn(0)).add(1)
+      val prev = atomicBlock(dyn(0)).fetchAdd(1, MemoryOrder.Relaxed)
+      p._1(lane) = prev
+    """, parameters = "output[Int](\"out\")") { kernel =>
+      val source = cuda(kernel)
+      contains(source, "extern __shared__", "::atomicAdd(", "::__nv_atomic_fetch_add(")
+    }
+
+    // Singleton tuple field types widen cleanly in traversals.
+    accepted("""
+      val pairs = deviceRange(0, p._2).map(i => (1: 1, i))
+      val total = pairs.foldLeft(0)((acc, pair) => acc + pair._1 + pair._2)
+      p._1(0) = total
+    """, parameters = "output[Int](\"out\"), value[Int](\"n\")") { _ => () }
+
+    // Effectful receivers must not be silently dropped.
+    rejected("var t = 0; val i = { t = 99; threadIdx }.x; p._5(0) = i.toFloat", "does not translate")
+    rejected("var t = 0; val r = { t = 99; flight4s.frontend.ScalaKernel }.deviceRange(0, p._6); r.foreach(i => p._5(i) = 0.0f)", "originate from deviceRange")
+    rejected("var t = 0; val pairs = deviceRange(0, p._6).map(i => ({ t = 99; Tuple2 }).apply(i, i)); p._5(0) = 0.0f", "tuple values require")
+
+    // Assigning Nothing to a device var produces a clean diagnostic, not an ExprCastException.
+    rejected("var x = 0; x = ???", "does not translate")
+
+    // Singleton literal types cannot be used as invariant storage element types.
+    rejected("val tile = sharedArray[1](4)", "Int, Float, Double, Boolean, Float16 and BFloat16 elements only")
+    rejected("val scratch = blockReduction[1](32)", "block reductions support Int, Float and Double elements only")
+
+    // Widened tuple aliases must be rejected.
+    rejected("val r = deviceRange(0, p._6).foldLeft((0, 1))((s, i) => (s._2, s._1 + i)); val x: Any = r; p._5(0) = 0.0f", "primitive locals and immutable buffer aliases only")

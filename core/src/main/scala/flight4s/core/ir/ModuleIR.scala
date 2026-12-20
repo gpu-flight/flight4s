@@ -75,6 +75,48 @@ object ModuleValidator:
         )
       }
 
+    // Explicit `extern __shared__` declarations have module-wide external linkage in CUDA C++.
+    val explicitDynamicShared = module.kernels.zipWithIndex.flatMap {
+      case (kernel, kernelIndex) =>
+        kernel.sharedMemory.zipWithIndex.collect {
+          case (shared @ SharedArray(name, valueType, DynamicSharedMemory, span), sharedIndex)
+              if !AutomaticBindingName.isGenerated(name) =>
+            (name, valueType, s"kernels[$kernelIndex].sharedMemory[$sharedIndex]", span)
+        }
+    }
+    val dynamicSharedLinkageErrors =
+      explicitDynamicShared
+        .groupBy(_._1)
+        .toVector
+        .sortBy(_._1)
+        .flatMap { case (name, declarations) =>
+          val types = declarations.map(_._2).distinct
+          val typeConflict =
+            if types.size > 1 then
+              Vector(
+                ValidationError(
+                  ValidationCode.ModuleSymbolConflict,
+                  s"dynamic shared array '$name' is declared with incompatible types across kernels: " +
+                    types.map(_.cudaName).mkString(", "),
+                  "module",
+                  declarations.head._4
+                )
+              )
+            else Vector.empty
+          val globalConflict =
+            if kernelNames.contains(name) then
+              Vector(
+                ValidationError(
+                  ValidationCode.ModuleSymbolConflict,
+                  s"dynamic shared array '$name' conflicts with a kernel name in the same module",
+                  declarations.head._3,
+                  declarations.head._4
+                )
+              )
+            else Vector.empty
+          typeConflict ++ globalConflict
+        }
+
     val kernelValidationResults = module.kernels.zipWithIndex.map {
       case (kernel, index) =>
         KernelValidator
@@ -98,6 +140,7 @@ object ModuleValidator:
         duplicateConstantErrors ++
         duplicateKernelErrors ++
         symbolConflictErrors ++
+        dynamicSharedLinkageErrors ++
         kernelErrors,
       kernelWarnings
     )

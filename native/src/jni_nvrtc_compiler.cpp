@@ -235,6 +235,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_queryNvrtcVersion(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }
@@ -258,6 +260,8 @@ Java_flight4s_runtime_cuda_internal_CudaNativeBindings_compileCuda(
     jni.throw_out_of_memory(error.what());
   } catch (const std::exception& error) {
     jni.throw_runtime_exception(error.what());
+  } catch (...) {
+    jni.throw_runtime_exception("unknown native C++ exception");
   }
   return nullptr;
 }

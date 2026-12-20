@@ -8,6 +8,7 @@ object MlpConfig:
     MlValidation.requireThat(config.inputSize > 0, s"inputSize must be positive, found ${config.inputSize}")
     MlValidation.requireThat(config.hiddenSize > 0, s"hiddenSize must be positive, found ${config.hiddenSize}")
     MlValidation.checkedSize(config.inputSize, config.hiddenSize, "weight matrix")
+    MlpKernels.parameterCount(config.inputSize, config.hiddenSize)
     ()
 
 /** Adam settings; l2 is coupled regularization applied through the gradient, never AdamW decay. */

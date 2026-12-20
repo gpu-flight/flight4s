@@ -248,12 +248,29 @@ CudaModuleResult CudaDriver::load_ptx(
       static_cast<unsigned int>(options.size()),
       options.data(),
       option_values.data());
+  std::string info_text;
+  std::string error_text;
+  try {
+    info_text = log_text(info_log);
+    error_text = log_text(error_log);
+  } catch (...) {
+    if (load_result == CUDA_SUCCESS && module != nullptr) {
+      cuModuleUnload(module);
+    }
+    throw;
+  }
   auto status = finish_context_operation(
       load_result,
       current,
-      log_text(info_log),
-      log_text(error_log));
+      std::move(info_text),
+      std::move(error_text));
   const bool succeeded = status.succeeded();
+  if (!succeeded && load_result == CUDA_SUCCESS && module != nullptr) {
+    CurrentContextScope cleanup(context);
+    if (cleanup.push_result() == CUDA_SUCCESS) {
+      cuModuleUnload(module);
+    }
+  }
   return {
       std::move(status),
       succeeded ? module : nullptr,
@@ -378,6 +395,12 @@ CudaStreamResult CudaDriver::create_stream(
   const auto create_result = cuStreamCreate(&stream, flags);
   auto status = finish_context_operation(create_result, current);
   const bool succeeded = status.succeeded();
+  if (!succeeded && create_result == CUDA_SUCCESS && stream != nullptr) {
+    CurrentContextScope cleanup(context);
+    if (cleanup.push_result() == CUDA_SUCCESS) {
+      cuStreamDestroy(stream);
+    }
+  }
   return {
       std::move(status),
       succeeded ? stream : nullptr,
@@ -427,6 +450,12 @@ CudaEventResult CudaDriver::create_event(
   const auto create_result = cuEventCreate(&event, flags);
   auto status = finish_context_operation(create_result, current);
   const bool succeeded = status.succeeded();
+  if (!succeeded && create_result == CUDA_SUCCESS && event != nullptr) {
+    CurrentContextScope cleanup(context);
+    if (cleanup.push_result() == CUDA_SUCCESS) {
+      cuEventDestroy(event);
+    }
+  }
   return {
       std::move(status),
       succeeded ? event : nullptr,
@@ -537,6 +566,12 @@ CudaPinnedMemoryResult CudaDriver::allocate_pinned_memory(
       0);
   auto status = finish_context_operation(allocation_result, current);
   const bool succeeded = status.succeeded();
+  if (!succeeded && allocation_result == CUDA_SUCCESS && address != nullptr) {
+    CurrentContextScope cleanup(context);
+    if (cleanup.push_result() == CUDA_SUCCESS) {
+      cuMemFreeHost(address);
+    }
+  }
   return {
       std::move(status),
       succeeded ? address : nullptr,
@@ -573,6 +608,12 @@ CudaDeviceMemoryResult CudaDriver::allocate_device_memory(
   auto status =
       finish_context_operation(allocation_result, current);
   const bool succeeded = status.succeeded();
+  if (!succeeded && allocation_result == CUDA_SUCCESS && address != 0) {
+    CurrentContextScope cleanup(context);
+    if (cleanup.push_result() == CUDA_SUCCESS) {
+      cuMemFree(address);
+    }
+  }
   return {
       std::move(status),
       succeeded ? address : 0,
@@ -722,7 +763,7 @@ CudaDriverStatus CudaDriver::begin_stream_capture(
     return make_driver_status(current.push_result());
   }
   return finish_context_operation(
-      cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_GLOBAL),
+      cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
       current);
 }
 
@@ -737,10 +778,15 @@ CudaGraphResult CudaDriver::end_stream_capture(
     return {make_driver_status(current.push_result()), nullptr};
   }
   CUgraph graph = nullptr;
-  const auto status = finish_context_operation(
-      cuStreamEndCapture(stream, &graph),
-      current);
+  const auto end_result = cuStreamEndCapture(stream, &graph);
+  const auto status = finish_context_operation(end_result, current);
   if (!status.succeeded()) {
+    if (end_result == CUDA_SUCCESS && graph != nullptr) {
+      CurrentContextScope cleanup(context);
+      if (cleanup.push_result() == CUDA_SUCCESS) {
+        cuGraphDestroy(graph);
+      }
+    }
     return {status, nullptr};
   }
   return {status, graph};
@@ -757,10 +803,15 @@ CudaGraphExecResult CudaDriver::instantiate_graph(
     return {make_driver_status(current.push_result()), nullptr};
   }
   CUgraphExec exec = nullptr;
-  const auto status = finish_context_operation(
-      cuGraphInstantiate(&exec, graph, 0),
-      current);
+  const auto instantiate_result = cuGraphInstantiate(&exec, graph, 0);
+  const auto status = finish_context_operation(instantiate_result, current);
   if (!status.succeeded()) {
+    if (instantiate_result == CUDA_SUCCESS && exec != nullptr) {
+      CurrentContextScope cleanup(context);
+      if (cleanup.push_result() == CUDA_SUCCESS) {
+        cuGraphExecDestroy(exec);
+      }
+    }
     return {status, nullptr};
   }
   return {status, exec};

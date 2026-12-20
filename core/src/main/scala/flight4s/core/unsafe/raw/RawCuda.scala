@@ -2,7 +2,7 @@ package flight4s.core.unsafe.raw
 
 import flight4s.core.abi.{KernelArgumentAbi, PackedKernelArguments}
 import flight4s.core.codegen.{CompilerOptions, KernelLaunchRequirements}
-import flight4s.core.ir.{KernelParam, KernelSignature}
+import flight4s.core.ir.{CudaIdentifier, KernelParam, KernelSignature}
 
 enum RawCudaDefinitionErrorCode:
   case InvalidEntryPoint
@@ -46,8 +46,6 @@ final case class RawCudaInvocation[Args <: Tuple](
     kernel.signature.pack(arguments)
 
 object RawCuda:
-  private val cudaIdentifier = raw"[A-Za-z_][A-Za-z0-9_]*".r
-
   def kernel[Args <: Tuple](
       entryPoint: String,
       signature: KernelSignature[Args],
@@ -68,7 +66,7 @@ object RawCuda:
     )
 
   private def validateEntryPoint(entryPoint: String): Unit =
-    if entryPoint == null || !cudaIdentifier.matches(entryPoint) then
+    if entryPoint == null || !CudaIdentifier.isValid(entryPoint) then
       throw RawCudaDefinitionError(
         RawCudaDefinitionErrorCode.InvalidEntryPoint,
         s"'$entryPoint' is not a valid CUDA entry-point identifier"
@@ -88,7 +86,7 @@ object RawCuda:
 
   private def validateParameters(parameters: Vector[KernelParam]): Unit =
     parameters.zipWithIndex.find { case (parameter, _) =>
-      parameter.name == null || !cudaIdentifier.matches(parameter.name)
+      parameter.name == null || !CudaIdentifier.isValid(parameter.name)
     }.foreach { case (parameter, index) =>
       throw RawCudaDefinitionError(
         RawCudaDefinitionErrorCode.InvalidParameterName,

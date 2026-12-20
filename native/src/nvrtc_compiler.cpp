@@ -198,13 +198,13 @@ NvrtcCompilation NvrtcCompiler::compile(
       nvrtc_program.compile(request.options);
   const auto log_result =
       nvrtc_program.read_log(result.compile_log);
-  if (log_result != NVRTC_SUCCESS) {
-    set_result(result, log_result);
+  if (compile_result != NVRTC_SUCCESS) {
+    set_result(result, compile_result);
     return result;
   }
 
-  if (compile_result != NVRTC_SUCCESS) {
-    set_result(result, compile_result);
+  if (log_result != NVRTC_SUCCESS) {
+    set_result(result, log_result);
     return result;
   }
 

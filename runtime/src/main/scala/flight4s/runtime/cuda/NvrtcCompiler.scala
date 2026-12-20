@@ -140,7 +140,11 @@ object NvrtcCompiler:
       "CUDA source must not be empty"
     )
     require(
-      programName.nonEmpty,
+      !input.source.contains('\u0000'),
+      "CUDA source must not contain a null character"
+    )
+    require(
+      programName != null && programName.nonEmpty,
       "NVRTC program name must not be empty"
     )
     require(

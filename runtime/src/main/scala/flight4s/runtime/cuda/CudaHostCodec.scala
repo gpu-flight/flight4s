@@ -55,7 +55,15 @@ object CudaHostCodec:
         bytes: ByteBuffer,
         elementCount: Int
     ): Array[T] =
+      require(elementCount >= 0, s"host codec element count must not be negative: $elementCount")
+      val sizeBytes = Math.multiplyExact(elementCount, cudaType.sizeBytes)
+      require(bytes != null && bytes.isDirect, "host codec source must be direct")
+      require(
+        bytes.capacity() >= sizeBytes,
+        s"host codec source capacity ${bytes.capacity()} is smaller than required size $sizeBytes"
+      )
       val input = bytes.duplicate().order(ByteOrder.nativeOrder())
+      input.clear()
       val values = allocate(elementCount)
       var index = 0
       while index < elementCount do

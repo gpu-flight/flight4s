@@ -22,6 +22,8 @@ final case class PoolStatistics(
 )
 
 object CudaMemoryPool:
+  private val MaxPooledPinnedBytes = 1L << 30
+
   /** Loan-pattern pool: trims and closes on every exit path. */
   def scoped[A](context: CudaContext, config: MemoryPoolConfig = MemoryPoolConfig())(
       body: CudaMemoryPool => Either[CudaDriverFailure, A]
@@ -31,11 +33,18 @@ object CudaMemoryPool:
         try body(pool)
         catch
           case error: Throwable =>
-            pool.close()
+            try
+              pool.close().left.foreach { failure =>
+                error.addSuppressed(CudaDriverException(failure))
+              }
+            catch
+              case closeError: Throwable =>
+                error.addSuppressed(closeError)
             throw error
       result match
         case Left(failure) =>
-          pool.close()
+          try pool.close()
+          catch case _: Throwable => ()
           Left(failure)
         case Right(value) => pool.close().map(_ => value)
     }
@@ -48,13 +57,19 @@ final class CudaMemoryPool private[cuda] (
     backend: CudaDriverBackend,
     config: MemoryPoolConfig
 ):
-  private final class DeviceBlock(val handle: Long, val classBytes: Long)
-  private final class PinnedBlock(val handle: Long, val classBytes: Long, val storage: ByteBuffer)
+  private final class DeviceBlock(val handle: Long, val classBytes: Long):
+    var wrapper: AutoCloseable = null
+    var freed: Boolean = false
+
+  private final class PinnedBlock(val handle: Long, val classBytes: Long, val storage: ByteBuffer):
+    var wrapper: AutoCloseable = null
+    var freed: Boolean = false
 
   private var deviceCached = Vector.empty[DeviceBlock]
   private var pinnedCached = Vector.empty[PinnedBlock]
   private var liveDevice = Vector.empty[DeviceBlock]
   private var livePinned = Vector.empty[PinnedBlock]
+  private var draining = false
   private var closed = false
   private var hits = 0L
   private var misses = 0L
@@ -80,8 +95,10 @@ final class CudaMemoryPool private[cuda] (
       )
       val sizeBytes = Math.multiplyExact(elementCount.toLong, valueType.sizeBytes.toLong)
       if sizeBytes > config.maxBlockBytes then
-        passThroughs += 1
-        context.allocate[T](elementCount)
+        context.allocate[T](elementCount).map { buffer =>
+          passThroughs += 1
+          buffer
+        }
       else
         val classBytes = roundUp(sizeBytes)
         takeDevice(classBytes).map(Right(_)).getOrElse {
@@ -95,7 +112,7 @@ final class CudaMemoryPool private[cuda] (
         }.map { block =>
           liveDevice :+= block
           liveBytesCount += block.classBytes
-          new CudaDeviceBuffer[T](
+          val buffer = new CudaDeviceBuffer[T](
             context = context,
             valueType = valueType,
             elementCount = elementCount,
@@ -104,6 +121,8 @@ final class CudaMemoryPool private[cuda] (
             backend = backend,
             releaseOverride = Some(() => returnDevice(block))
           )
+          block.wrapper = buffer
+          buffer
         }
     }
 
@@ -121,20 +140,28 @@ final class CudaMemoryPool private[cuda] (
         sizeBytes <= Int.MaxValue,
         s"CUDA pinned buffers require at most ${Int.MaxValue} bytes: $sizeBytes"
       )
-      if sizeBytes > config.maxBlockBytes then
-        passThroughs += 1
-        context.allocatePinned[T](elementCount)
+      if sizeBytes > config.maxBlockBytes || sizeBytes > CudaMemoryPool.MaxPooledPinnedBytes then
+        context.allocatePinned[T](elementCount).map { buffer =>
+          passThroughs += 1
+          buffer
+        }
       else
         val classBytes = roundUp(sizeBytes)
         takePinned(classBytes).map(Right(_)).getOrElse {
           val result = backend.allocatePinnedMemory(context.nativeHandle, classBytes)
           if result.status.succeeded then
-            require(result.handle != 0L, "successful CUDA pinned allocation returned a null address")
-            require(
-              result.storage != null && result.storage.isDirect &&
-                result.storage.capacity() == classBytes.toInt,
-              "successful CUDA pinned allocation returned invalid storage"
-            )
+            try
+              require(result.handle != 0L, "successful CUDA pinned allocation returned a null address")
+              require(
+                result.storage != null && result.storage.isDirect &&
+                  result.storage.capacity() == classBytes.toInt,
+                "successful CUDA pinned allocation returned invalid storage"
+              )
+            catch
+              case error: Throwable =>
+                if result.handle != 0L then
+                  backend.freePinnedMemory(context.nativeHandle, result.handle)
+                throw error
             misses += 1
             Right(new PinnedBlock(result.handle, classBytes, result.storage))
           else
@@ -142,7 +169,7 @@ final class CudaMemoryPool private[cuda] (
         }.map { block =>
           livePinned :+= block
           liveBytesCount += block.classBytes
-          new CudaPinnedBuffer[T](
+          val buffer = new CudaPinnedBuffer[T](
             context = context,
             valueType = valueType,
             elementCount = elementCount,
@@ -152,6 +179,8 @@ final class CudaMemoryPool private[cuda] (
             backend = backend,
             releaseOverride = Some(() => returnPinned(block))
           )
+          block.wrapper = buffer
+          buffer
         }
     }
 
@@ -199,11 +228,11 @@ final class CudaMemoryPool private[cuda] (
       try body(resource)
       catch
         case error: Throwable =>
-          closeRecording(resource)
+          closeRecording(resource, Some(error))
           throw error
     result match
       case left @ Left(_) =>
-        closeRecording(resource)
+        closeRecording(resource, None)
         left
       case Right(value) =>
         try
@@ -211,15 +240,17 @@ final class CudaMemoryPool private[cuda] (
           Right(value)
         catch case error: CudaDriverException => Left(error.failure)
 
-  private def closeRecording(resource: AutoCloseable): Unit =
+  private def closeRecording(resource: AutoCloseable, primaryError: Option[Throwable]): Unit =
     try resource.close()
     catch
       case _: CudaDriverException =>
         context.synchronizedLifecycle { failedReleases += 1 }
+      case closeError: Throwable =>
+        primaryError.foreach(_.addSuppressed(closeError))
 
   private def requireOpenPool(): Unit =
     context.requireOpen()
-    if closed then throw IllegalStateException("CUDA memory pool is closed")
+    if closed || draining then throw IllegalStateException("CUDA memory pool is closed")
 
   private def roundUp(bytes: Long): Long =
     var classBytes = 256L
@@ -248,90 +279,126 @@ final class CudaMemoryPool private[cuda] (
 
   private def returnDevice(block: DeviceBlock): Either[CudaDriverFailure, Unit] =
     context.synchronizedLifecycle {
-      liveDevice = liveDevice.filterNot(_ eq block)
-      liveBytesCount -= block.classBytes
-      if closed then
+      if block.freed then Right(())
+      else if closed || draining then
         val status = backend.freeDeviceMemory(context.nativeHandle, block.handle)
-        if status.succeeded then Right(())
+        if status.succeeded then
+          block.freed = true
+          block.wrapper = null
+          liveDevice = liveDevice.filterNot(_ eq block)
+          liveBytesCount -= block.classBytes
+          if draining && liveDevice.isEmpty && livePinned.isEmpty &&
+              deviceCached.isEmpty && pinnedCached.isEmpty then
+            closed = true
+          Right(())
         else Left(CudaDriverFailure.fromStatus("CUDA pooled device free", status))
-      else if cachedBytesCount + block.classBytes > config.maxCachedBytes then
-        val status = backend.freeDeviceMemory(context.nativeHandle, block.handle)
-        if status.succeeded then Right(())
+      else
+        block.wrapper = null
+        liveDevice = liveDevice.filterNot(_ eq block)
+        liveBytesCount -= block.classBytes
+        if cachedBytesCount + block.classBytes > config.maxCachedBytes then
+          val status = backend.freeDeviceMemory(context.nativeHandle, block.handle)
+          if status.succeeded then
+            block.freed = true
+            Right(())
+          else
+            // Keep the block cached for a later trim; the close itself succeeds.
+            failedReleases += 1
+            deviceCached :+= block
+            cachedBytesCount += block.classBytes
+            Right(())
         else
-          // Keep the block cached for a later trim; the close itself succeeds.
-          failedReleases += 1
           deviceCached :+= block
           cachedBytesCount += block.classBytes
           Right(())
-      else
-        deviceCached :+= block
-        cachedBytesCount += block.classBytes
-        Right(())
     }
 
   private def returnPinned(block: PinnedBlock): Either[CudaDriverFailure, Unit] =
     context.synchronizedLifecycle {
-      livePinned = livePinned.filterNot(_ eq block)
-      liveBytesCount -= block.classBytes
-      if closed then
+      if block.freed then Right(())
+      else if closed || draining then
         val status = backend.freePinnedMemory(context.nativeHandle, block.handle)
-        if status.succeeded then Right(())
+        if status.succeeded then
+          block.freed = true
+          block.wrapper = null
+          livePinned = livePinned.filterNot(_ eq block)
+          liveBytesCount -= block.classBytes
+          if draining && liveDevice.isEmpty && livePinned.isEmpty &&
+              deviceCached.isEmpty && pinnedCached.isEmpty then
+            closed = true
+          Right(())
         else Left(CudaDriverFailure.fromStatus("CUDA pooled pinned free", status))
-      else if cachedBytesCount + block.classBytes > config.maxCachedBytes then
-        val status = backend.freePinnedMemory(context.nativeHandle, block.handle)
-        if status.succeeded then Right(())
+      else
+        block.wrapper = null
+        livePinned = livePinned.filterNot(_ eq block)
+        liveBytesCount -= block.classBytes
+        if cachedBytesCount + block.classBytes > config.maxCachedBytes then
+          val status = backend.freePinnedMemory(context.nativeHandle, block.handle)
+          if status.succeeded then
+            block.freed = true
+            Right(())
+          else
+            failedReleases += 1
+            pinnedCached :+= block
+            cachedBytesCount += block.classBytes
+            Right(())
         else
-          failedReleases += 1
           pinnedCached :+= block
           cachedBytesCount += block.classBytes
           Right(())
-      else
-        pinnedCached :+= block
-        cachedBytesCount += block.classBytes
-        Right(())
     }
 
   private def trimLocked(): Either[CudaDriverFailure, Unit] =
     var firstFailure = Option.empty[CudaDriverFailure]
     deviceCached = deviceCached.filter { block =>
-      val status = backend.freeDeviceMemory(context.nativeHandle, block.handle)
-      if status.succeeded then
-        cachedBytesCount -= block.classBytes
-        false
+      if block.freed then false
       else
-        if firstFailure.isEmpty then
-          firstFailure = Some(CudaDriverFailure.fromStatus(
-            s"CUDA pooled device free of ${block.classBytes} bytes", status))
-        true
+        val status = backend.freeDeviceMemory(context.nativeHandle, block.handle)
+        if status.succeeded then
+          block.freed = true
+          cachedBytesCount -= block.classBytes
+          false
+        else
+          if firstFailure.isEmpty then
+            firstFailure = Some(CudaDriverFailure.fromStatus(
+              s"CUDA pooled device free of ${block.classBytes} bytes", status))
+          true
     }
     pinnedCached = pinnedCached.filter { block =>
-      val status = backend.freePinnedMemory(context.nativeHandle, block.handle)
-      if status.succeeded then
-        cachedBytesCount -= block.classBytes
-        false
+      if block.freed then false
       else
-        if firstFailure.isEmpty then
-          firstFailure = Some(CudaDriverFailure.fromStatus(
-            s"CUDA pooled pinned free of ${block.classBytes} bytes", status))
-        true
+        val status = backend.freePinnedMemory(context.nativeHandle, block.handle)
+        if status.succeeded then
+          block.freed = true
+          cachedBytesCount -= block.classBytes
+          false
+        else
+          if firstFailure.isEmpty then
+            firstFailure = Some(CudaDriverFailure.fromStatus(
+              s"CUDA pooled pinned free of ${block.classBytes} bytes", status))
+          true
     }
     firstFailure.toLeft(())
 
   private def closeFromContext(): Unit = context.synchronizedLifecycle {
     if !closed then
-      // The context is closing: live blocks can never be used again, free them too.
-      liveDevice.foreach { block =>
-        deviceCached :+= block
-        cachedBytesCount += block.classBytes
+      draining = true
+      var firstError: Throwable = null
+      def recordError(error: Throwable): Unit =
+        if firstError == null then firstError = error
+        else firstError.addSuppressed(error)
+
+      // Request close on live pooled wrappers: idle blocks free now; in-flight
+      // blocks defer until their stream/graph completes, avoiding GPU UAF and double-free.
+      val activeWrappers =
+        (liveDevice.map(_.wrapper) ++ livePinned.map(_.wrapper)).filter(_ != null)
+      activeWrappers.foreach { wrapper =>
+        try wrapper.close()
+        catch case error: Throwable => recordError(error)
       }
-      livePinned.foreach { block =>
-        pinnedCached :+= block
-        cachedBytesCount += block.classBytes
-      }
-      liveDevice = Vector.empty
-      livePinned = Vector.empty
-      liveBytesCount = 0L
-      trimLocked() match
-        case Left(failure) => throw CudaDriverException(failure)
-        case Right(()) => closed = true
+      trimLocked().left.foreach(failure => recordError(CudaDriverException(failure)))
+      if firstError != null then throw firstError
+      if liveDevice.isEmpty && livePinned.isEmpty &&
+          deviceCached.isEmpty && pinnedCached.isEmpty then
+        closed = true
   }

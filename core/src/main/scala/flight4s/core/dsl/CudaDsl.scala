@@ -15,12 +15,21 @@ object CudaDsl:
       private val automaticNames: AutomaticBindingName.Scope = new AutomaticBindingName.Scope
   ):
     private val statements = ArrayBuffer.empty[Stmt]
+    private var completed = false
+
+    private def requireOpen(): Unit =
+      if completed then
+        throw IllegalStateException(
+          "cannot stage DSL statements into a block builder after its block has closed"
+        )
 
     private[dsl] def append(statement: Stmt): Unit =
+      requireOpen()
       ExpressionStaging.requireStatementsAllowed(statement.span)
       statements += statement
 
     private[dsl] def declareShared(memory: SharedArray[?, ?]): Unit =
+      requireOpen()
       ExpressionStaging.requireStatementsAllowed(memory.span)
       sharedDeclarations match
         case Some(declarations) =>
@@ -33,11 +42,13 @@ object CudaDsl:
           )
 
     private[dsl] def nested(): BlockBuilder =
+      requireOpen()
       BlockBuilder(None, collectiveBlocks, automaticNames)
 
     private[dsl] def freshName(label: String): String = automaticNames.next(label)
 
     private[dsl] def requireBlock(shape: LaunchBlock, span: SourceSpan): Unit =
+      requireOpen()
       ExpressionStaging.requireStatementsAllowed(span)
       collectiveBlocks += BlockShapeRequirement(shape, span)
 
@@ -45,6 +56,7 @@ object CudaDsl:
       collectiveBlocks.toVector.distinct
 
     private[dsl] def result(): Block =
+      completed = true
       Block(statements.toVector)
 
     private[dsl] def sharedMemory: Vector[SharedArray[?, ?]] =
@@ -317,14 +329,14 @@ object CudaDsl:
       from: Expr[Int],
       until: Expr[Int]
   )(using builder: BlockBuilder): GpuRange =
-    gpuRange(builder.freshName("index"), from, until)
+    new GpuRange(builder.freshName("index"), from, until, step = 1, explicitIndexName = false)
 
   def gpuRange(
       indexName: String,
       from: Expr[Int],
       until: Expr[Int]
   ): GpuRange =
-    new GpuRange(indexName, from, until)
+    new GpuRange(indexName, from, until, step = 1, explicitIndexName = true)
 
   def local[T](initial: Expr[T])(using
       valueType: CudaType[T], builder: BlockBuilder, position: DslSourcePosition

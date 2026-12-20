@@ -193,7 +193,13 @@ private[core] object IrNormalizer:
     case vector: FloatVectorConstruct[?] =>
       vector.copy(components = vector.components.map(expression(_, scope))).asInstanceOf[Expr[T]]
     case component: FloatVectorComponent[?] =>
-      component.copy(value = expression(component.value, scope)).asInstanceOf[Expr[T]]
+      val value = expression(component.value, scope)
+      value match
+        case construct: FloatVectorConstruct[?]
+            if component.index >= 0 && component.index < construct.components.size =>
+          withSpan(construct.components(component.index), component.span).asInstanceOf[Expr[T]]
+        case _ =>
+          component.copy(value = value).asInstanceOf[Expr[T]]
     case comparison: Compare[?] =>
       normalizeComparison(comparison, scope).asInstanceOf[Expr[T]]
     case conditional: Conditional[?] =>

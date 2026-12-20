@@ -1,8 +1,11 @@
 package flight4s.core.ir
 
-private[ir] object CudaIdentifier:
+private[core] object CudaIdentifier:
   private val syntax = raw"[A-Za-z_][A-Za-z0-9_]*".r
-  private val vectorTypeNames = Set("float2", "float4")
+  private val cudaBuiltins = Set(
+    "float2", "float4",
+    "threadIdx", "blockIdx", "blockDim", "gridDim", "warpSize"
+  )
   private val keywords = Set(
     "alignas", "alignof", "asm", "auto", "bool", "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t",
     "class", "concept", "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await", "co_return",
@@ -16,4 +19,8 @@ private[ir] object CudaIdentifier:
   )
 
   def isValid(value: String): Boolean =
-    syntax.matches(value) && !vectorTypeNames.contains(value) && !keywords.contains(value)
+    value != null &&
+      syntax.matches(value) &&
+      !value.startsWith("__") &&
+      !cudaBuiltins.contains(value) &&
+      !keywords.contains(value)

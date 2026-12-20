@@ -126,8 +126,10 @@ object NativeArgumentStorage:
     else
       val allocationSize = Math.addExact(sizeBytes, alignmentBytes - 1)
       val allocation = ByteBuffer.allocateDirect(allocationSize)
-      val aligned = allocation
-        .alignedSlice(alignmentBytes)
-        .order(ByteOrder.nativeOrder())
-      aligned.limit(sizeBytes)
-      aligned.slice().order(ByteOrder.nativeOrder())
+      val misalignment = allocation.alignmentOffset(0, alignmentBytes)
+      val offset =
+        if misalignment == 0 then 0
+        else alignmentBytes - misalignment
+      allocation.position(offset)
+      allocation.limit(Math.addExact(offset, sizeBytes))
+      allocation.slice().order(ByteOrder.nativeOrder())

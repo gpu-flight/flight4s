@@ -9,6 +9,7 @@ import flight4s.core.compiler.*
 private[cuda] object ToolkitIncludes:
   val PropertyName: String = "flight4s.cuda.include.path"
   val EnvironmentName: String = "CUDA_PATH"
+  val AlternateEnvironmentName: String = "CUDA_HOME"
   val FailureName: String = "FLIGHT4S_TOOLKIT_HEADER_NOT_FOUND"
 
   private val IncludeLine = """(?m)^\s*#\s*include\s*<([^>]+)>""".r
@@ -33,10 +34,11 @@ private[cuda] object ToolkitIncludes:
     else
       val candidates = Vector(
         systemProperty(PropertyName).map(value => (PropertyName, directory(value))),
-        environment(EnvironmentName).map(value => (EnvironmentName, directory(value, "include")))
+        environment(EnvironmentName).map(value => (EnvironmentName, directory(value, "include"))),
+        environment(AlternateEnvironmentName).map(value => (AlternateEnvironmentName, directory(value, "include")))
       ).flatten
       val searched = candidates.map { (source, path) =>
-        (source, path, headers.filterNot(header => path.exists(dir => isFile(dir.resolve(header)))))
+        (source, path, headers.filterNot(header => path.exists(dir => resolveFile(dir, header).exists(isFile))))
       }
       searched.collectFirst { case (_, Some(dir), Vector()) => dir } match
         case Some(dir) =>
@@ -68,6 +70,10 @@ private[cuda] object ToolkitIncludes:
 
   private def isIncludeOption(option: String): Boolean =
     option.startsWith("--include-path") || option.startsWith("-I")
+
+  private def resolveFile(directory: Path, header: String): Option[Path] =
+    try Some(directory.resolve(header))
+    catch case _: InvalidPathException => None
 
   private def directory(first: String, more: String*): Option[Path] =
     if first.isBlank then None

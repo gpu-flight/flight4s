@@ -374,6 +374,19 @@ class NvrtcArtifactStoreSuite extends FunSuite:
       assert(Files.isDirectory(store.directory))
     }
 
+  test("rejects a manifest with a huge options.count without exhausting memory"):
+    withStore { store =>
+      val module = generated("HugeOptions.scala")
+      val key = compilationKey(module)
+      assertEquals(store.store(key, artifact(module)), Right(()))
+      val manifestPath = store.entryPath(key).resolve("manifest")
+      val updated = Files.readString(manifestPath).replaceFirst("options\\.count=\\d+", "options.count=2147483647")
+      Files.writeString(manifestPath, updated)
+      store.load(key, module) match
+        case Left(_: NvrtcArtifactStoreInvalidEntry) => ()
+        case other => fail(s"expected invalid entry for oversized options.count, found $other")
+    }
+
   private def load(
       store: NvrtcArtifactStore,
       key: NvrtcCompilationKey,

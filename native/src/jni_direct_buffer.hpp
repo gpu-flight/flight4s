@@ -11,7 +11,8 @@ class DirectBufferView final {
   [[nodiscard]] static DirectBufferView require_exact(
       JNIEnv* environment,
       jobject buffer,
-      const char* description);
+      const char* description,
+      bool require_writable = false);
 
   [[nodiscard]] void* data() const noexcept;
   [[nodiscard]] std::int64_t size_bytes() const noexcept;

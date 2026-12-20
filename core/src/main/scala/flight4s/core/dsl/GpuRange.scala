@@ -9,10 +9,11 @@ final class GpuRange private[dsl] (
     val indexName: String,
     val from: Expr[Int],
     val until: Expr[Int],
-    val step: Int = 1
+    val step: Int = 1,
+    private val explicitIndexName: Boolean = true
 ) extends GpuTraversal[Int]:
   def by(step: Int): GpuRange =
-    new GpuRange(indexName, from, until, step)
+    new GpuRange(indexName, from, until, step, explicitIndexName)
 
   def map[T](valueAt: Expr[Int] => Expr[T]): MappedGpuRange[T] =
     new MappedGpuRange(this, valueAt)
@@ -40,7 +41,8 @@ final class GpuRange private[dsl] (
   def foreach(
       body: Expr[Int] => (BlockBuilder ?=> Unit)
   )(using builder: BlockBuilder, position: DslSourcePosition): Unit =
-    gpuFor(indexName, from, until, step)(body)
+    val loopIndexName = if explicitIndexName then indexName else builder.freshName("index")
+    gpuFor(loopIndexName, from, until, step)(body)
 
 /** Composed expression builders, not a materialized JVM or GPU collection.
   * Callbacks run once per terminal during staging and should only build expressions.

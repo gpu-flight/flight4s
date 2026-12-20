@@ -1,6 +1,8 @@
 ThisBuild / version := "0.1.0-SNAPSHOT"
 ThisBuild / scalaVersion := "3.8.1"
 ThisBuild / organization := "io.github.gpu-flight"
+// Float16 host conversions require JDK 20+ (java.lang.Float.floatToFloat16 / float16ToFloat).
+ThisBuild / javacOptions ++= Seq("--release", "21")
 ThisBuild / homepage := Some(url("https://github.com/gpu-flight/flight4s"))
 ThisBuild / scmInfo := Some(
   ScmInfo(
